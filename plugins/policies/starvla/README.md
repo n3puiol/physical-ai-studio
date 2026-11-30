@@ -865,15 +865,16 @@ episodes, frames 0 and 60) through the package and through StarVLA's PyTorch `pr
 float32 on the same CPU, with the same noise for QwenPI; StarVLA's published checkpoints were
 converted to safetensors with PyTorch's weights-only loader first:
 
-| Checkpoint                                       | Package | Validation, vs PyTorch    | 10 real frames, vs PyTorch  | Error vs recorded actions¹ | CPU per chunk²  |
-| ------------------------------------------------ | ------- | ------------------------- | --------------------------- | -------------------------- | --------------- |
-| StarVLA's QwenOFT LIBERO, Qwen3-VL-4B            | 8.2 GB  | max 5.4e-5                | max 5.4e-5                  | 0.0070 / 0.0070            | 1.29 s / 2.04 s |
-| StarVLA's QwenPI LIBERO, Qwen3-VL-4B (3.35B DiT) | 14.8 GB | max 0.014, cosine 0.99996 | max 0.014, cosine ≥ 0.99994 | 0.066 / 0.066              | 2.51 s / 4.55 s |
-| QwenOFT, 20-step smoke run, Qwen3-VL-4B          | 8.2 GB  | max 5.9e-4                | max 6.5e-4                  |                            | 1.18 s / 1.89 s |
-| QwenOFT, 20-step smoke run, Qwen3-VL-2B, state   | 3.7 GB  | max 6.0e-4                | max 8.7e-4                  |                            | 0.70 s / 1.18 s |
+| Checkpoint                                        | Package | Validation, vs PyTorch    | 10 real frames, vs PyTorch  | Error vs recorded actions¹ | CPU per chunk²  |
+| ------------------------------------------------- | ------- | ------------------------- | --------------------------- | -------------------------- | --------------- |
+| StarVLA's QwenOFT LIBERO, Qwen3-VL-4B             | 8.2 GB  | max 5.4e-5                | max 5.4e-5                  | 0.0070 / 0.0070            | 1.29 s / 2.04 s |
+| StarVLA's QwenPI LIBERO, Qwen3-VL-4B (3.35B DiT)³ | 14.8 GB | max 0.014, cosine 0.99996 | max 0.014, cosine ≥ 0.99994 | 0.066 / 0.066              | 2.51 s / 4.55 s |
+| QwenOFT, 20-step smoke run, Qwen3-VL-4B           | 8.2 GB  | max 5.9e-4                | max 6.5e-4                  |                            | 1.18 s / 1.89 s |
+| QwenOFT, 20-step smoke run, Qwen3-VL-2B, state    | 3.7 GB  | max 6.0e-4                | max 8.7e-4                  |                            | 0.70 s / 1.18 s |
 
 ¹ Mean absolute error of the unnormalized chunk against the dataset's actions, PyTorch / OpenVINO.
 ² OpenVINO / PyTorch float32, i9-10920X.
+³ Without the card's compatibility override (see below); with it, the export validated within 1.3e-3.
 
 In closed loop on LIBERO-goal, on the 8× A100 machine: StarVLA's LIBERO client ran 100 episodes (10
 per task, seed 7) against StarVLA's own server on a GPU, and against this plugin's server with the
@@ -881,21 +882,36 @@ fp16 OpenVINO package on one 26-core Xeon Gold 5320 socket. The client was patch
 LIBERO's 256-pixel frames instead of shrinking them to 224, since an OpenVINO package takes the
 resolution it was exported for:
 
-| Checkpoint               | StarVLA's server, GPU | OpenVINO package, CPU |
-| ------------------------ | --------------------- | --------------------- |
-| StarVLA's QwenOFT LIBERO | 99/100 (15 min)       | 98/100 (34 min)       |
-| StarVLA's QwenPI LIBERO  | 65/100 (32 min)       | 68/100 (73 min)       |
+| Checkpoint                                        | StarVLA's server, GPU | OpenVINO package, CPU |
+| ------------------------------------------------- | --------------------- | --------------------- |
+| StarVLA's QwenOFT LIBERO                          | 99/100 (15 min)       | 98/100 (34 min)       |
+| StarVLA's QwenPI LIBERO, with its card's override | 99/100 (14 min)       | 96/100 (44 min)       |
+| StarVLA's QwenPI LIBERO, without it               | 65/100 (32 min)       | 68/100 (73 min)       |
 
-Both differences are within what repeated runs of one server vary by (two episodes for QwenOFT, see
-[StarVLA's benchmark clients](#starvlas-benchmark-clients)), and QwenPI's noise comes from numpy in the package and from PyTorch in StarVLA's
-server, so its episodes differ individually.
+QwenOFT's difference is within what repeated runs of one server vary by (two episodes, see
+[StarVLA's benchmark clients](#starvlas-benchmark-clients)). QwenPI's noise comes from numpy in the
+package and from PyTorch in StarVLA's server, so its episodes differ individually; with the
+override, the package failed four episodes on three tasks and StarVLA's server one, a difference a
+two-proportion test does not tell apart from chance (p ≈ 0.17).
 
-QwenPI's absolute score is low on both sides for another reason. Its model card reports 96.2% on
-`libero_goal` with `framework.action_model.diffusion_model_cfg.use_canonical_forward=false`, which
-builds the all-cross-attention DiT the checkpoint was trained with instead of today's interleaved
-one. Both runs above, and two controls with StarVLA's unmodified 224-pixel client (66/100, and
-69/100 with `--use_bf16`), used today's default. The export builds the head from the run's
-`config.yaml`, so that is where the override would go; an export with it has not been tried.
+StarVLA's published QwenPI was trained with an older DiT in which every block cross-attends to the
+VLM. Its model card asks for `framework.action_model.diffusion_model_cfg.use_canonical_forward=false`,
+which builds that DiT; without it, StarVLA builds today's interleaved one, and the checkpoint
+succeeds about two times in three on both sides (also 66/100, and 69/100 with `--use_bf16`, through
+StarVLA's unmodified 224-pixel client). The plugin's exports take no config overrides, so set it in
+the run's `config.yaml` before exporting:
+
+```yaml
+framework:
+  action_model:
+    diffusion_model_cfg:
+      use_canonical_forward: false
+```
+
+Both exports read the head from that file. With the override, the loaded head had all 36 DiT blocks
+cross-attending, the OpenVINO export traced it (validation max 1.3e-3, cosine 0.9999994, against
+0.014 for the default head), and the card's own setup (StarVLA's unmodified client with `--use_bf16`)
+scored 98/100; the card reports 96.2%.
 
 QwenPI's 20-step smoke runs do not validate, and the export refuses them. Their head is barely
 trained and amplifies rounding: the traced text graph differs from transformers' own by 1e-6
