@@ -25,6 +25,7 @@ The head's inputs are named in the package descriptor; packages without that ent
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 from typing import TYPE_CHECKING, Any
@@ -46,6 +47,9 @@ NORMALIZATION_MODES = ("q99", "mean_std", "min_max", "binary")
 # flow-matching noise, and QwenOFT's hidden states at its action-query tokens.
 HEAD_INPUTS = ("vl_embs", "attention_mask", "state", "noise", "queries")
 _MAX_ASPECT_RATIO = 200
+# Bicubic filter radius in source pixels before widening, and torchvision's largest uint8 weight precision.
+_CUBIC_SUPPORT = 2.0
+_MAX_WEIGHT_BITS = 22
 
 
 def smart_resize(height: int, width: int, factor: int, min_pixels: int, max_pixels: int) -> tuple[int, int]:
@@ -73,21 +77,75 @@ def smart_resize(height: int, width: int, factor: int, min_pixels: int, max_pixe
     return resized_height, resized_width
 
 
+@functools.lru_cache(maxsize=16)
+def _bicubic_taps(in_size: int, out_size: int) -> tuple[np.ndarray, np.ndarray, int]:
+    """Source indices, fixed-point weights and their precision for one resized axis.
+
+    PIL-style antialiased bicubic (a = -0.5): the filter widens by the scale when shrinking and
+    each output's weights are normalized. As in torchvision's uint8 kernel, the weights are
+    rounded to int16 with the most fractional bits that keep the largest weight in range.
+
+    Returns:
+        (out_size, taps) source indices, (out_size, taps) integer weights, and their precision.
+    """
+    scale = in_size / out_size
+    support = _CUBIC_SUPPORT * max(scale, 1.0)
+    inverse = 1.0 / scale if scale >= 1.0 else 1.0
+    centers = scale * (np.arange(out_size) + 0.5)
+    # astype truncates toward zero, like the C++ casts these bounds come from.
+    first = np.maximum((centers - support + 0.5).astype(np.int64), 0)
+    count = np.minimum((centers + support + 0.5).astype(np.int64), in_size) - first
+    taps = np.arange(int(count.max()))
+    x = np.abs((taps[None] + first[:, None] - centers[:, None] + 0.5) * inverse)
+    a = -0.5  # Keys' cubic convolution coefficient, as in PIL and torchvision.
+    near = ((a + 2) * x - (a + 3)) * x * x + 1
+    far = ((a * x - 5 * a) * x + 8 * a) * x - 4 * a
+    weights = np.where(taps[None] < count[:, None], np.where(x < 1, near, np.where(x < _CUBIC_SUPPORT, far, 0.0)), 0.0)
+    weights /= weights.sum(axis=1, keepdims=True)
+    precision = 0
+    while precision < _MAX_WEIGHT_BITS and int(0.5 + weights.max() * (1 << (precision + 1))) < 1 << 15:
+        precision += 1
+    scaled = weights * (1 << precision)
+    fixed = np.where(scaled < 0, scaled - 0.5, scaled + 0.5).astype(np.int64)
+    return np.minimum(first[:, None] + taps[None], in_size - 1), fixed, precision
+
+
+def resize_bicubic(image: np.ndarray, height: int, width: int) -> np.ndarray:
+    """Resize an HWC uint8 image as Qwen-VL's processor does.
+
+    Antialiased bicubic in two rounded uint8 passes, columns then rows, which reproduces
+    torchvision's ``resize(uint8, BICUBIC, antialias=True)`` exactly on x86 CPUs with AVX2,
+    where StarVLA's processor runs.
+
+    Returns:
+        uint8 array of shape (height, width, channels).
+    """
+    pixels = image.astype(np.int64)
+    for axis, size in ((1, width), (0, height)):
+        if pixels.shape[axis] == size:
+            continue
+        index, weights, precision = _bicubic_taps(pixels.shape[axis], size)
+        total = np.full((*pixels.shape[:axis], size, *pixels.shape[axis + 1 :]), 1 << (precision - 1), np.int64)
+        shape = [1] * pixels.ndim
+        shape[axis] = size
+        for tap in range(index.shape[1]):
+            total += np.take(pixels, index[:, tap], axis=axis) * weights[:, tap].reshape(shape)
+        pixels = np.clip(total >> precision, 0, 255)
+    return pixels.astype(np.uint8)
+
+
 def image_patches(image: np.ndarray, spec: dict[str, Any]) -> np.ndarray:
     """Turn one HWC uint8 RGB image into Qwen-VL's flattened patch rows.
 
-    Matches ``Qwen2VLImageProcessorFast`` (fused rescale/normalize, frame repeated to the
-    temporal patch size, merge-window patch order). A resize uses OpenCV bicubic, which is close
-    to but not bit-identical with torchvision; the export records the measured difference.
+    Matches ``Qwen2VLImageProcessorFast``: its resize to the patch grid (``resize_bicubic``),
+    fused rescale/normalize, frame repeated to the temporal patch size, merge-window patch order.
 
     Returns:
         float32 array of shape (grid_h * grid_w, channels * temporal * patch * patch).
     """
     resized = tuple(spec["resized"])
     if tuple(image.shape[:2]) != resized:
-        import cv2  # Only needed when the camera size is not a patch multiple.
-
-        image = cv2.resize(image, (resized[1], resized[0]), interpolation=cv2.INTER_CUBIC)
+        image = resize_bicubic(image, *resized)
     # Fused rescale/normalize, as in transformers: (x - 255 * mean) / (255 * std).
     pixels = (image.astype(np.float32) - np.float32(255.0) * np.asarray(spec["mean"], dtype=np.float32)) / (
         np.float32(255.0) * np.asarray(spec["std"], dtype=np.float32)

@@ -34,6 +34,38 @@ def test_smart_resize_matches_qwen_vl(size: tuple[int, int], expected: tuple[int
     assert pipeline.smart_resize(*size, 32, 65536, 16777216) == expected
 
 
+@pytest.mark.parametrize(
+    ("size", "resized"),
+    [((224, 224), (256, 256)), ((200, 300), (224, 320)), ((480, 640), (256, 352)), ((120, 160), (256, 320))],
+)
+def test_resize_matches_torchvision_uint8_bicubic(size: tuple[int, int], resized: tuple[int, int]) -> None:
+    torch = pytest.importorskip("torch")
+    functional = pytest.importorskip("torchvision.transforms.v2.functional")
+    if "AVX2" not in torch.backends.cpu.get_cpu_capability():
+        pytest.skip("torchvision's exact uint8 bicubic kernel needs AVX2")
+    rng = np.random.default_rng(0)
+    yy, xx = np.mgrid[0 : size[0], 0 : size[1]]
+    smooth = np.stack([127 + 120 * np.sin(xx / 7 + c) * np.cos(yy / 11) for c in range(3)], -1).astype(np.uint8)
+    for image in (rng.integers(0, 256, (*size, 3), dtype=np.uint8), smooth):
+        expected = functional.resize(
+            torch.from_numpy(image).permute(2, 0, 1),
+            list(resized),
+            interpolation=functional.InterpolationMode.BICUBIC,
+            antialias=True,
+        )
+        np.testing.assert_array_equal(pipeline.resize_bicubic(image, *resized), expected.permute(1, 2, 0).numpy())
+
+
+def test_resize_keeps_an_axis_that_already_has_its_size() -> None:
+    image = np.random.default_rng(1).integers(0, 256, (6, 9, 3), dtype=np.uint8)
+    np.testing.assert_array_equal(pipeline.resize_bicubic(image, 6, 9), image)
+    widened = pipeline.resize_bicubic(image, 6, 12)
+    assert widened.shape == (6, 12, 3)
+    assert widened.dtype == np.uint8
+    # A constant image stays constant: each output's weights sum to one in fixed point.
+    np.testing.assert_array_equal(pipeline.resize_bicubic(np.full((7, 5, 3), 200, np.uint8), 16, 11), 200)
+
+
 def test_image_patches_use_merge_window_order() -> None:
     spec = {"resized": [8, 8], "mean": [0.0] * 3, "std": [1 / 255] * 3, "patch_size": 2, "temporal_patch_size": 2}
     spec["merge_size"] = 2
