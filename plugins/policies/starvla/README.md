@@ -502,7 +502,7 @@ zero-padding the UMT5 text embeddings after the instruction, where the encoder's
 The pinned commit, and `starVLA_dev` as of 2026-11-26, pad every checkpoint that way, so this one
 receives different text conditioning than it was trained with. Plugin runs train and infer on the
 same commit, so they are not affected. Converted to safetensors with PyTorch's weights-only loader
-(bit-identical) and exported with `export_native`, the checkpoint's package matched StarVLA's own
+(bit-identical) and exported with explicit export options, the checkpoint's package matched StarVLA's own
 `predict_action` exactly on a real frame. On `libero_goal` with StarVLA's unmodified client (seed 7):
 
 - StarVLA's own server at the pinned commit: 5 of 30 episodes (3 per task; only two tasks ever succeeded).
@@ -762,6 +762,13 @@ map state, and the worker ignores it for such checkpoints. State transforms othe
 `StateActionToTensor` and
 `StateActionTransform` are rejected rather than silently bypassed.
 
+Copy your reviewed mapping to `<run>/io.json`, then call
+`Engine.get("starvla").export(run, "exports/starvla")`. This uses the local
+backbone and single normalization key recorded by training. Export options
+replace any of those settings, or supply them for a checkpoint without a run
+record, such as one trained outside the plugin; multi-key statistics need an
+explicit `unnorm_key`:
+
 ```python
 import json
 from pathlib import Path
@@ -769,7 +776,7 @@ from physicalai.engine import Engine
 from physicalai_starvla_policy_plugin.package import IoSpec
 
 io = IoSpec.from_dict(json.loads(Path("plugins/policies/starvla/configs/libero_io.json").read_text()))
-package = Engine.get("starvla").export_native(
+package = Engine.get("starvla").export(
     "/absolute/path/to/runs/starvla/final_model/model.safetensors",
     "exports/starvla",
     backbone_path="/absolute/path/to/Qwen3-VL-4B-Instruct",
@@ -778,10 +785,11 @@ package = Engine.get("starvla").export_native(
 )
 ```
 
-Alternatively, copy your reviewed mapping to `<run>/io.json`, then call
-`Engine.get("starvla").export(run, "exports/starvla")`. This uses the local
-backbone and single normalization key recorded by training. Multi-key statistics
-require explicit `export_native(..., unnorm_key=...)`.
+The options can also be passed as one object, as
+`options=StarVLAExportOptions(backbone_path=..., io=..., unnorm_key=...)` from
+`physicalai_starvla_policy_plugin.engine`; keywords keep callers of
+`Engine.get("starvla")` free of plugin imports. Unknown options, both forms at
+once, and OpenVINO-only options on a native export are refused.
 
 Exports contain a Runtime manifest, trained safetensors, config/statistics, I/O
 mapping, environment pins, and the complete local backbone/processor. This
@@ -793,30 +801,33 @@ Materialize Hugging Face cache symlinks before export.
 
 ## OpenVINO export
 
-`export_native(..., backend="openvino")` (or `export(run, out, backend="openvino")`) converts a
-QwenGR00T, QwenPI or QwenOFT checkpoint on a Qwen3-VL backbone on CPU in a second locked
+`export(run, out, backend="openvino")` converts a QwenGR00T, QwenPI or QwenOFT checkpoint on a Qwen3-VL backbone on CPU in a second locked
 environment, `envs/qwengr00t-openvino/`: the training project plus OpenVINO 2026.4.1 and NNCF, with
 every shared package at the same locked version. Adding the converter never changes the training
 pins. The three frameworks share that environment, as they share the training one. QwenFast, the
 world-model frameworks and Qwen3.5 backbones export native packages only, and an OpenVINO export of
 them is refused before anything is staged.
 
-Runs and native packages record the hash of the training lock. Those made before the workers moved
-to Python 3.11 are refused by `export(run)` and by Runtime; re-export their checkpoint with
-`export_native(...)`. OpenVINO packages run without a worker and are not affected.
+Runs and native packages record the hash of the training lock. Runs made before the workers moved
+to Python 3.11 cannot supply their settings to `export(run)`, and their packages are refused by
+Runtime; re-export them with `backbone_path`, `io` and `unnorm_key` given, so the record is not read.
+OpenVINO packages run without a worker and are not affected.
 
 ```python
-package = Engine.get("starvla").export_native(
+package = Engine.get("starvla").export(
     "/absolute/path/to/runs/starvla/final_model/model.safetensors",
     "exports/starvla-openvino",
+    backend="openvino",
     backbone_path="/absolute/path/to/Qwen3-VL-4B-Instruct",
     io=io,
     unnorm_key="franka",
-    backend="openvino",
     openvino_weights="fp16",  # fp32 | fp16 | int8 (INT8 text model, fp16 vision and head)
     image_size=(256, 256),  # optional: default is the training dataset's camera resolution
 )
 ```
+
+`openvino_weights` and `image_size`, and `interpreter` (a Python that replaces the locked export
+environment), apply to `backend="openvino"` only.
 
 The package holds three graphs and the data needed to run them without StarVLA:
 
@@ -987,7 +998,7 @@ OpenVINO packages therefore need a client that sends the resolution they were ex
 Verified on one RTX 3090 with StarVLA's published `StarVLA/Qwen3-VL-OFT-LIBERO-4in1` checkpoint
 (QwenOFT on Qwen3-VL-4B, revision `39177146`), whose model card reports 98.6% on `libero_goal`.
 StarVLA publishes it as a PyTorch pickle, which the plugin refuses; for this check it was converted
-to safetensors with PyTorch's weights-only loader and then exported with `export_native`. StarVLA's
+to safetensors with PyTorch's weights-only loader and then exported with explicit export options. StarVLA's
 unmodified LIBERO client ran 100 `libero_goal` episodes (10 per task, seed 7) twice: against StarVLA's
 own server and against this server with the native package, both without `--use_bf16`. Both
 succeeded in 98 of 100 episodes, with the same outcome in every episode, in about 8.5 minutes each.

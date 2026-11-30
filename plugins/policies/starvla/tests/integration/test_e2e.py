@@ -42,7 +42,7 @@ def test_twenty_steps_export_and_runtime(tmp_path: Path, monkeypatch: pytest.Mon
     )
     assert run.checkpoint is not None
     assert run.checkpoint.is_file()
-    package = engine.export_native(
+    package = engine.export(
         run,
         tmp_path / "export",
         backbone_path=backbone,

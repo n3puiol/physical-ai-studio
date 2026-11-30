@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -48,6 +49,29 @@ QWEN35_ENABLEMENT = Enablement(
     upstream=f"https://github.com/starVLA/starVLA@{environments.QWENGR00T_QWEN35.revision} on transformers 5",
     env=environments.QWENGR00T_QWEN35.worker_env(),
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class StarVLAExportOptions:
+    """Settings for ``StarVLAEngine.export``; a run trained by this plugin needs none of them.
+
+    Attributes:
+        backbone_path: Local backbone folder (Qwen3-VL, Qwen3.5, Cosmos-Predict2 or Wan2.2-TI2V).
+            Default: the run record's.
+        io: Robot mapping: cameras, state and action slices. Default: the ``io.json`` beside the run.
+        unnorm_key: Key of the normalization statistics in ``dataset_statistics.json``. Default: the
+            run record's.
+        openvino_weights: OpenVINO weight format, ``fp32``, ``fp16`` or ``int8``; ``openvino`` only.
+            Default: ``fp16``.
+        image_size: Camera (height, width) the OpenVINO graphs are exported for; ``openvino`` only.
+            Default: the training dataset's camera resolution.
+    """
+
+    backbone_path: str | Path | None = None
+    io: IoSpec | None = None
+    unnorm_key: str | None = None
+    openvino_weights: str | None = None
+    image_size: tuple[int, int] | None = None
 
 
 class StarVLAEngine(TrainingEngine):
@@ -168,86 +192,71 @@ class StarVLAEngine(TrainingEngine):
         )
 
     @classmethod
-    def export(cls, source: Run | str | Path, output_path: str | Path, backend: str | None = "native") -> Path:
-        """Export using physicalai_run.json and an explicit io.json beside the run.
-
-        ``backend="openvino"`` converts on CPU in the locked OpenVINO export environment with
-        fp16 weights and the camera resolution of the training dataset. Use export_native for
-        checkpoints trained outside the plugin, a different robot mapping, backbone, camera
-        resolution, or OpenVINO weight format.
-
-        Returns:
-            Runtime package directory.
-
-        Raises:
-            ValueError: If the training record has different environment pins.
-        """
-        checkpoint = _checkpoint(source)
-        root = checkpoint.parents[1]
-        record = json.loads((root / RUN_INFO).read_text())
-        policy = framework_from_config(root / "config.yaml") or ""
-        spec = environments.for_policy(policy, environments.backbone_for(policy, record.get("backbone_path")))
-        if record.get("environment") != spec.provenance():
-            msg = f"Training record pins differ from the installed StarVLA {spec.policy} environment."
-            raise ValueError(msg)
-        return cls.export_native(
-            checkpoint,
-            output_path,
-            backend=backend,
-            backbone_path=record["backbone_path"],
-            io=IoSpec.from_dict(json.loads((root / "io.json").read_text())),
-            unnorm_key=record["unnorm_key"],
-        )
-
-    @classmethod
-    def export_native(
+    def export(
         cls,
         source: Run | str | Path,
         output_path: str | Path,
-        *,
-        backbone_path: str | Path,
-        io: IoSpec,
-        unnorm_key: str,
         backend: str | None = "native",
-        openvino_weights: str = "fp16",
-        image_size: tuple[int, int] | None = None,
+        *,
+        options: StarVLAExportOptions | None = None,
         interpreter: str | Path | None = None,
+        **export_options: Any,  # ruff: ignore[any-type]  # Fields of StarVLAExportOptions.
     ) -> Path:
-        """Package native weights, or convert them to OpenVINO, with normalization and robot mapping.
+        """Package a checkpoint for Runtime: ``native`` (isolated CUDA worker) or ``openvino`` (in-process).
 
-        ``native`` copies the checkpoint and local backbone for the isolated CUDA worker.
-        ``openvino`` converts in the locked export environment (``interpreter`` overrides it) and
-        validates against PyTorch; the package then runs in-process on any OpenVINO device.
-        ``openvino_weights`` is one of ``fp32``, ``fp16`` or ``int8``. ``image_size`` (height,
-        width) fixes the camera resolution; by default it is read from the training dataset.
+        A run trained by this plugin needs no options: the backbone and normalization key come from
+        its ``physicalai_run.json``, which must record the installed environment's pins, and the robot
+        mapping from the ``io.json`` beside it. Options replace those settings, or supply them for a
+        checkpoint without a run record, such as one of StarVLA's published checkpoints converted to
+        safetensors; with all three given, the record is not read, so a run recorded with other pins
+        (made before the workers moved to Python 3.11) exports too. Pass either
+        ``options=StarVLAExportOptions(...)`` or its fields as keywords, so callers using
+        ``Engine.get("starvla")`` need not import the plugin.
+
+        ``native`` copies the checkpoint and local backbone for the isolated CUDA worker. ``openvino``
+        converts on CPU in the locked export environment (``interpreter`` replaces it), checks the
+        graphs against StarVLA's PyTorch, and writes a package that runs in-process on any OpenVINO
+        device; ``openvino_weights``, ``image_size`` and ``interpreter`` apply to it only.
 
         Returns:
             Runtime package directory.
 
         Raises:
-            ValueError: If the requested backend is unsupported.
+            ValueError: If the backend or an option is unsupported, both ``options`` and keyword
+                options are given, a setting is missing, or the run record has other pins.
         """
-        if backend == "openvino":
-            return write_openvino_package(
-                _checkpoint(source),
-                Path(output_path),
-                backbone=Path(backbone_path),
-                io=io,
-                unnorm_key=unnorm_key,
-                weights=openvino_weights,
-                image_size=image_size,
-                interpreter=interpreter,
-            )
-        if backend not in {None, "native"}:
+        selected = "native" if backend is None else backend
+        if selected not in {"native", "openvino"}:
             msg = "StarVLA exports native or openvino Runtime packages."
             raise ValueError(msg)
-        return write_package(
-            _checkpoint(source),
-            Path(output_path),
-            backbone=Path(backbone_path),
-            io=io,
-            unnorm_key=unnorm_key,
-        )
+        if options is not None and export_options:
+            msg = "Pass either options=StarVLAExportOptions(...) or keyword export options, not both."
+            raise ValueError(msg)
+        unknown = set(export_options) - {field.name for field in dataclasses.fields(StarVLAExportOptions)}
+        if unknown:
+            known = ", ".join(field.name for field in dataclasses.fields(StarVLAExportOptions))
+            msg = f"Unknown StarVLA export options {sorted(unknown)}; the options are {known}."
+            raise ValueError(msg)
+        resolved = options if options is not None else StarVLAExportOptions(**export_options)
+        if selected == "native" and (
+            resolved.openvino_weights is not None or resolved.image_size is not None or interpreter is not None
+        ):
+            msg = "openvino_weights, image_size and interpreter apply to the openvino backend only."
+            raise ValueError(msg)
+        checkpoint = _checkpoint(source)
+        backbone, io, unnorm_key = _export_settings(checkpoint, resolved)
+        if selected == "openvino":
+            return write_openvino_package(
+                checkpoint,
+                Path(output_path),
+                backbone=backbone,
+                io=io,
+                unnorm_key=unnorm_key,
+                weights=resolved.openvino_weights or "fp16",
+                image_size=resolved.image_size,
+                interpreter=interpreter,
+            )
+        return write_package(checkpoint, Path(output_path), backbone=backbone, io=io, unnorm_key=unnorm_key)
 
     @classmethod
     def policies(cls) -> list[str]:
@@ -307,6 +316,42 @@ def _config_from_cli(arguments: Sequence[str]) -> tuple[str | None, list[str]]:
     if config is not None and not Path(config).expanduser().is_file():
         config = None
     return config, overrides
+
+
+def _export_settings(checkpoint: Path, options: StarVLAExportOptions) -> tuple[Path, IoSpec, str]:
+    """The backbone, robot mapping and normalization key: from the options, else from the run.
+
+    Returns:
+        Backbone folder, robot mapping and normalization key.
+
+    Raises:
+        ValueError: If a setting is missing for a checkpoint without a run record or ``io.json``, or
+            the run record supplying one was made with other environment pins.
+    """
+    if options.backbone_path is not None and options.io is not None and options.unnorm_key is not None:
+        return Path(options.backbone_path), options.io, options.unnorm_key
+    root = checkpoint.parents[1]
+    missing = [name for name in ("backbone_path", "io", "unnorm_key") if getattr(options, name) is None]
+    if not (root / RUN_INFO).is_file():
+        msg = f"The checkpoint has no {RUN_INFO} beside its run; pass {', '.join(missing)}."
+        raise ValueError(msg)
+    record = json.loads((root / RUN_INFO).read_text())
+    policy = framework_from_config(root / "config.yaml") or ""
+    spec = environments.for_policy(policy, environments.backbone_for(policy, record.get("backbone_path")))
+    if record.get("environment") != spec.provenance():
+        msg = (
+            f"Training record pins differ from the installed StarVLA {spec.policy} environment; "
+            "pass backbone_path, io and unnorm_key to export without it."
+        )
+        raise ValueError(msg)
+    io = options.io
+    if io is None:
+        if not (root / "io.json").is_file():
+            msg = "The run has no io.json; pass io."
+            raise ValueError(msg)
+        io = IoSpec.from_dict(json.loads((root / "io.json").read_text()))
+    backbone = Path(options.backbone_path if options.backbone_path is not None else record["backbone_path"])
+    return backbone, io, options.unnorm_key if options.unnorm_key is not None else record["unnorm_key"]
 
 
 def _checkpoint(source: Run | str | Path) -> Path:

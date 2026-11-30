@@ -325,13 +325,13 @@ def test_openvino_export_keeps_only_graphs_and_records_provenance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls = _fake_export_worker(descriptor, monkeypatch)
-    output = engine.StarVLAEngine.export_native(
+    output = engine.StarVLAEngine.export(
         checkpoint,
         tmp_path / "ov",
+        backend="openvino",
         backbone_path=backbone,
         io=io,
         unnorm_key="franka",
-        backend="openvino",
         openvino_weights="int8",
         image_size=(4, 4),
     )

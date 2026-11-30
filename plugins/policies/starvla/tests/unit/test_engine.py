@@ -229,14 +229,87 @@ def test_export_from_run(checkpoint: Path, backbone: Path, io: IoSpec, tmp_path:
     exported = engine.StarVLAEngine.export(Run("starvla", root, checkpoint), tmp_path / "out")
     assert load_descriptor(exported / ARTIFACT)["unnorm_key"] == "franka"
     with pytest.raises(ValueError, match="native or openvino"):
-        engine.StarVLAEngine.export_native(
+        engine.StarVLAEngine.export(
             checkpoint,
             tmp_path / "onnx",
+            backend="onnx",
             backbone_path=backbone,
             io=io,
             unnorm_key="franka",
-            backend="onnx",
         )
+
+
+def test_export_options_come_as_keywords_or_one_object(
+    checkpoint: Path,
+    backbone: Path,
+    io: IoSpec,
+    tmp_path: Path,
+) -> None:
+    """A checkpoint without a run record (trained outside the plugin) takes all three settings."""
+    by_keywords = engine.StarVLAEngine.export(
+        checkpoint,
+        tmp_path / "kw",
+        backbone_path=backbone,
+        io=io,
+        unnorm_key="franka",
+    )
+    options = engine.StarVLAExportOptions(backbone_path=backbone, io=io, unnorm_key="franka")
+    by_object = engine.StarVLAEngine.export(checkpoint, tmp_path / "obj", options=options)
+
+    assert load_descriptor(by_keywords / ARTIFACT) == load_descriptor(by_object / ARTIFACT)
+    with pytest.raises(ValueError, match="not both"):
+        engine.StarVLAEngine.export(checkpoint, tmp_path / "both", options=options, unnorm_key="franka")
+    with pytest.raises(ValueError, match=r"Unknown StarVLA export options \['weights'\]"):
+        engine.StarVLAEngine.export(checkpoint, tmp_path / "typo", options=None, weights="int8")
+    with pytest.raises(ValueError, match=r"no physicalai_run\.json.*pass unnorm_key"):
+        engine.StarVLAEngine.export(checkpoint, tmp_path / "partial", backbone_path=backbone, io=io)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [{"openvino_weights": "int8"}, {"image_size": (4, 4)}, {"interpreter": "/opt/python"}],
+)
+def test_openvino_options_are_refused_for_native_packages(
+    checkpoint: Path,
+    backbone: Path,
+    io: IoSpec,
+    tmp_path: Path,
+    option: dict,
+) -> None:
+    with pytest.raises(ValueError, match="openvino backend only"):
+        engine.StarVLAEngine.export(
+            checkpoint,
+            tmp_path / "out",
+            backbone_path=backbone,
+            io=io,
+            unnorm_key="franka",
+            **option,
+        )
+
+
+def test_options_replace_or_bypass_the_run_record(checkpoint: Path, backbone: Path, io: IoSpec, tmp_path: Path) -> None:
+    root = checkpoint.parents[1]
+    (root / "io.json").write_text(json.dumps({"cameras": io.cameras, "state": io.state, "action": io.action}))
+    record = {"environment": {"revision": "old"}, "backbone_path": str(backbone), "unnorm_key": "franka"}
+    (root / RUN_INFO).write_text(json.dumps(record))
+    run = Run("starvla", root, checkpoint)
+    # A run recorded with other pins (before the Python 3.11 move) does not supply settings...
+    with pytest.raises(ValueError, match=r"pins differ.*pass backbone_path, io and unnorm_key"):
+        engine.StarVLAEngine.export(run, tmp_path / "stale")
+    # ...but exports with all three given.
+    explicit = engine.StarVLAEngine.export(
+        run,
+        tmp_path / "explicit",
+        backbone_path=backbone,
+        io=io,
+        unnorm_key="franka",
+    )
+    assert load_descriptor(explicit / ARTIFACT)["unnorm_key"] == "franka"
+
+    (root / RUN_INFO).write_text(json.dumps({**record, "environment": environments.QWENGR00T.provenance()}))
+    one_camera = IoSpec(cameras={"video.main": "front"}, state={}, action=io.action)
+    replaced = engine.StarVLAEngine.export(run, tmp_path / "replaced", io=one_camera)
+    assert load_descriptor(replaced / ARTIFACT)["io"]["cameras"] == {"video.main": "front"}
 
 
 def test_cli_inherits_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,13 +364,13 @@ def test_frameworks_without_a_conversion_are_refused_before_staging(
     monkeypatch.setattr(environments, "interpreter_path", prepared)
     monkeypatch.setattr(openvino_package, "write_package", staged)
     with pytest.raises(ValueError, match=f"'{framework}' has no OpenVINO export"):
-        engine.StarVLAEngine.export_native(
+        engine.StarVLAEngine.export(
             checkpoint,
             tmp_path / "openvino",
+            backend="openvino",
             backbone_path=backbone,
             io=io,
             unnorm_key="franka",
-            backend="openvino",
         )
     prepared.assert_not_called()
     staged.assert_not_called()
