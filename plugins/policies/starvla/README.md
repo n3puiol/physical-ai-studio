@@ -873,13 +873,18 @@ validation below.
 
 The checkpoint, backbone weights and Python code are not included. Numpy glue
 (`_worker/starvla_openvino_pipeline.py`) reproduces the Qwen3-VL image preprocessing, chat prompt,
-multimodal RoPE ids, image-token scatter and StarVLA's normalization. The export worker first
+multimodal RoPE ids, image-token scatter and StarVLA's normalization. The preprocessing includes the
+processor's resize to the patch grid, which enlarges cameras below 256×256 (224-pixel frames become
+256×256): a numpy port of torchvision's antialiased uint8 bicubic, equal to it bit for bit on x86
+CPUs with AVX2, where StarVLA's processor runs. The export worker first
 checks the PyTorch graphs it traces against StarVLA, stage by stage on a synthetic observation: the
 text graph must reproduce StarVLA's hidden states (relative difference 1e-5), and the head, fed
 StarVLA's own hidden states, its `predict_action` (1e-4). Before writing `validation` into
 `package.json`, it runs the torch-free pipeline on the same observation and requires it to match:
 
-- Token ids, position ids, pixel values and normalization must match exactly.
+- Token ids and position ids must be equal, and normalization must match within 1e-5 (state) and
+  1e-4 (actions). Pixel values are recorded; they are identical to the processor's when the export
+  runs on an x86 CPU with AVX2.
 - Normalized actions must match the traced PyTorch graphs within the weight format's tolerance.
 
 The export fails rather than writing an unvalidated package.
@@ -911,23 +916,39 @@ converted to safetensors with PyTorch's weights-only loader first:
 ² OpenVINO / PyTorch float32, i9-10920X.
 ³ Without the card's compatibility override (see below); with it, the export validated within 1.3e-3.
 
+The same two checkpoints exported for 224-pixel cameras, the size StarVLA's LIBERO client sends
+(QwenPI with its card's override), on the 8× A100 machine. The real-frame check first shrinks the
+frames to 224 pixels as that client does (PIL bilinear); Qwen3-VL's processor then enlarges them to
+256×256 on both sides. The last two rows run the same packages through the pipeline's earlier
+OpenCV bicubic resize, which made 224-pixel exports fail their validation:
+
+| Checkpoint, 224-pixel cameras            | Validation, vs PyTorch | 10 real frames, vs PyTorch     | Pixels vs processor | Error vs recorded actions¹ |
+| ---------------------------------------- | ---------------------- | ------------------------------ | ------------------- | -------------------------- |
+| StarVLA's QwenOFT LIBERO                 | max 4.5e-5             | max 6.6e-5                     | equal               | 0.0083 / 0.0083            |
+| StarVLA's QwenPI LIBERO, card's override | max 4.2e-4             | max 0.0042, cosine ≥ 0.9999985 | equal               | 0.0107 / 0.0107            |
+| QwenOFT, earlier OpenCV resize           |                        | max 0.13, cosine ≥ 0.998       | up to 9 levels      | 0.0083 / 0.0110            |
+| QwenPI, earlier OpenCV resize            |                        | max 0.059, cosine ≥ 0.9997     | up to 9 levels      | 0.0107 / 0.0110            |
+
 In closed loop on LIBERO-goal, on the 8× A100 machine: StarVLA's LIBERO client ran 100 episodes (10
-per task, seed 7) against StarVLA's own server on a GPU, and against this plugin's server with the
-fp16 OpenVINO package on one 26-core Xeon Gold 5320 socket. The client was patched only to send
-LIBERO's 256-pixel frames instead of shrinking them to 224, since an OpenVINO package takes the
-resolution it was exported for:
+per task, seed 7) against StarVLA's own server in float32 on a GPU, and against this plugin's server
+with the fp16 OpenVINO package on one 26-core Xeon Gold 5320 socket. StarVLA's unmodified client
+sends 224-pixel frames, so the packages were exported with `image_size=(224, 224)`; an earlier round
+patched the client to send LIBERO's 256-pixel frames instead, to packages exported for that size:
 
-| Checkpoint                                        | StarVLA's server, GPU | OpenVINO package, CPU |
-| ------------------------------------------------- | --------------------- | --------------------- |
-| StarVLA's QwenOFT LIBERO                          | 99/100 (15 min)       | 98/100 (34 min)       |
-| StarVLA's QwenPI LIBERO, with its card's override | 99/100 (14 min)       | 96/100 (44 min)       |
-| StarVLA's QwenPI LIBERO, without it               | 65/100 (32 min)       | 68/100 (73 min)       |
+| Checkpoint                                        | Client frames | StarVLA's server, GPU | OpenVINO package, CPU |
+| ------------------------------------------------- | ------------- | --------------------- | --------------------- |
+| StarVLA's QwenOFT LIBERO                          | 224, as sent  | 98/100 (16 min)       | 98/100 (31 min)       |
+| StarVLA's QwenPI LIBERO, with its card's override | 224, as sent  | 98/100 (22 min)       | 96/100 (45 min)       |
+| StarVLA's QwenOFT LIBERO                          | 256, patched  | 99/100 (15 min)       | 98/100 (34 min)       |
+| StarVLA's QwenPI LIBERO, with its card's override | 256, patched  | 99/100 (14 min)       | 96/100 (44 min)       |
+| StarVLA's QwenPI LIBERO, without it               | 256, patched  | 65/100 (32 min)       | 68/100 (73 min)       |
 
-QwenOFT's difference is within what repeated runs of one server vary by (two episodes, see
-[StarVLA's benchmark clients](#starvlas-benchmark-clients)). QwenPI's noise comes from numpy in the
-package and from PyTorch in StarVLA's server, so its episodes differ individually; with the
-override, the package failed four episodes on three tasks and StarVLA's server one, a difference a
-two-proportion test does not tell apart from chance (p ≈ 0.17).
+The four 224-pixel runs ran at once. QwenOFT's package and StarVLA's server differed on two episodes,
+one each way. QwenPI's noise comes from numpy in the package and from PyTorch in StarVLA's server, so
+its episodes can differ individually; at 224 pixels both failed the same two episodes and the
+package two more, and at 256 pixels the package failed four episodes on three tasks and StarVLA's
+server one. Neither difference is distinguishable from chance (Fisher's exact test p ≈ 0.68 at 224
+pixels, two-proportion test p ≈ 0.17 at 256).
 
 StarVLA's published QwenPI was trained with an older DiT in which every block cross-attends to the
 VLM. Its model card asks for `framework.action_model.diffusion_model_cfg.use_canonical_forward=false`,
@@ -1022,10 +1043,10 @@ cd /path/to/starVLA && PYTHONPATH=$PWD python examples/simBenchmarks/LIBERO/eval
 ```
 
 StarVLA's LIBERO client renders 256-pixel frames and resizes them to 224 pixels before sending them.
-Native packages accept that, as StarVLA's own server does. Qwen3-VL's processor enlarges images below
-256×256 before encoding them; an OpenVINO package reproduces that enlargement with OpenCV, which does
-not match it closely enough at 224 pixels, so a 224-pixel OpenVINO export fails its own validation.
-OpenVINO packages therefore need a client that sends the resolution they were exported for.
+Native packages accept that, as StarVLA's own server does. An OpenVINO package takes the camera size
+it was exported for, so export it with `image_size=(224, 224)` for this client; Qwen3-VL's processor
+enlarges 224-pixel frames to 256×256 before encoding them, and the package reproduces that
+enlargement exactly.
 
 Verified on one RTX 3090 with StarVLA's published `StarVLA/Qwen3-VL-OFT-LIBERO-4in1` checkpoint
 (QwenOFT on Qwen3-VL-4B, revision `39177146`), whose model card reports 98.6% on `libero_goal`.
