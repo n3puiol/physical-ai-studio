@@ -20,8 +20,13 @@ environment (see the README).
 
 Both need ``torch`` and ``safetensors`` (the plugin's ``train`` extra). Usage::
 
-    python -m physicalai_starvla_policy_plugin.rlinf export <run_dir> <rlinf_dir>
-    python -m physicalai_starvla_policy_plugin.rlinf import <rlinf_policy.safetensors> <run_dir> <new_run_dir>
+    python -m physicalai_starvla_policy_plugin.rlinf export <run_dir> <rlinf_dir> [--override KEY=VALUE ...]
+    python -m physicalai_starvla_policy_plugin.rlinf import <rlinf_policy.safetensors> <run_dir> <new_run_dir> \
+        [--override KEY=VALUE ...]
+
+``--override`` changes the config RLinf builds the model from, as for ``export``, for example a
+published checkpoint's compatibility flag; give ``import`` the same ones, so the new run builds the
+model RLinf trained.
 """
 
 from __future__ import annotations
@@ -35,7 +40,7 @@ from typing import TYPE_CHECKING
 
 from . import environments
 from ._worker.starvla_worker_common import DEFAULT_BACKBONE
-from .package import RUN_INFO, framework_from_config
+from .package import RUN_INFO, copy_config, framework_from_config, parse_config_overrides
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -47,18 +52,23 @@ RLINF_FRAMEWORKS = frozenset({"QwenGR00T", "QwenOFT", "QwenPI"})
 RLINF_PREFIX = "starvla_model."
 _CHECKPOINT = Path("final_model") / "model.safetensors"
 _RUN_FILES = ("config.yaml", "config.full.yaml", "dataset_statistics.json", "io.json")
+_CONFIGS = frozenset({"config.yaml", "config.full.yaml"})
 
 
-def export_for_rlinf(run_dir: Path, output: Path) -> Path:
+def export_for_rlinf(run_dir: Path, output: Path, overrides: Sequence[str] = ()) -> Path:
     """Write a plugin run in StarVLA's run layout, for RLinf to start from.
+
+    ``overrides`` (``KEY=VALUE``, as for ``export``) change the ``config.yaml`` RLinf builds the model
+    from; the run's own config stays as trained. Pass the same ones to :func:`import_from_rlinf`.
 
     Returns:
         The safetensors checkpoint; its ``.pt`` conversion beside it is RLinf's model path.
 
     Raises:
-        ValueError: If RLinf cannot run the run's framework or backbone.
+        ValueError: If RLinf cannot run the run's framework or backbone, or an override is refused.
         FileExistsError: If the output exists.
     """
+    parsed = parse_config_overrides(overrides)
     run_dir = run_dir.expanduser().resolve(strict=True)
     framework = framework_from_config(run_dir / "config.yaml")
     record = json.loads((run_dir / RUN_INFO).read_text())
@@ -72,19 +82,24 @@ def export_for_rlinf(run_dir: Path, output: Path) -> Path:
         msg = f"{output} already exists."
         raise FileExistsError(msg)
     (output / "checkpoints").mkdir(parents=True)
-    for name in ("config.yaml", "dataset_statistics.json"):
-        shutil.copy2(run_dir / name, output / name)
+    copy_config(run_dir / "config.yaml", output / "config.yaml", parsed)
+    shutil.copy2(run_dir / "dataset_statistics.json", output / "dataset_statistics.json")
     checkpoint = output / "checkpoints" / "steps_0_model.safetensors"
     shutil.copy2(run_dir / _CHECKPOINT, checkpoint)
     return checkpoint
 
 
-def import_from_rlinf(weights: Path, run_dir: Path, output: Path) -> Path:
+def import_from_rlinf(weights: Path, run_dir: Path, output: Path, overrides: Sequence[str] = ()) -> Path:
     """Write a plugin run holding the policy RLinf trained from ``run_dir``.
 
     ``weights`` is RLinf's trained policy converted to safetensors in RLinf's environment. Its
     StarVLA weights must match the starting run's in name and shape, and they keep the starting
     run's dtypes; RLinf's own parameters are left out.
+
+    ``overrides`` must be the ones given to :func:`export_for_rlinf`: RLinf trained the model they
+    build, so the new run's config carries them, and exporting it builds that model again. The run
+    record lists them under ``post_training``. The weights cannot tell whether they match: both
+    variants of an architecture flag can have the same shapes.
 
     Returns:
         The new run directory.
@@ -95,6 +110,7 @@ def import_from_rlinf(weights: Path, run_dir: Path, output: Path) -> Path:
     """
     from safetensors.torch import load_file, save_file  # ruff: ignore[import-outside-top-level]  # Train extra.
 
+    parsed = parse_config_overrides(overrides)
     weights = Path(weights).expanduser().resolve(strict=True)
     if weights.suffix != ".safetensors":
         msg = f"{weights.name}: the plugin imports safetensors only; convert RLinf's .pt in RLinf's environment."
@@ -128,7 +144,7 @@ def import_from_rlinf(weights: Path, run_dir: Path, output: Path) -> Path:
     save_file({key: trained[key].to(base[key].dtype).contiguous() for key in base}, str(output / _CHECKPOINT))
     for name in _RUN_FILES:
         if (run_dir / name).is_file():
-            shutil.copy2(run_dir / name, output / name)
+            copy_config(run_dir / name, output / name, parsed if name in _CONFIGS else ())
     record = json.loads((run_dir / RUN_INFO).read_text())
     record["post_training"] = {
         "framework": "rlinf",
@@ -136,6 +152,8 @@ def import_from_rlinf(weights: Path, run_dir: Path, output: Path) -> Path:
         "weights": str(weights),
         "weights_sha256": hashlib.sha256(weights.read_bytes()).hexdigest(),
     }
+    if parsed:
+        record["post_training"]["config_overrides"] = [item.removeprefix("--") for item in overrides]
     (output / RUN_INFO).write_text(json.dumps(record, indent=2) + "\n")
     return output
 
@@ -151,11 +169,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     imported.add_argument("weights", type=Path)
     imported.add_argument("run_dir", type=Path, help="The run RLinf started from")
     imported.add_argument("output", type=Path)
+    for command in (export, imported):
+        command.add_argument(
+            "--override",
+            action="append",
+            default=[],
+            metavar="KEY=VALUE",
+            help="Change the config the model is built from (repeatable); give import the same as export",
+        )
     args = parser.parse_args(argv)
     if args.command == "export":
-        print(export_for_rlinf(args.run_dir, args.output))  # ruff: ignore[print]
+        print(export_for_rlinf(args.run_dir, args.output, args.override))  # ruff: ignore[print]
     else:
-        print(import_from_rlinf(args.weights, args.run_dir, args.output))  # ruff: ignore[print]
+        print(import_from_rlinf(args.weights, args.run_dir, args.output, args.override))  # ruff: ignore[print]
 
 
 if __name__ == "__main__":

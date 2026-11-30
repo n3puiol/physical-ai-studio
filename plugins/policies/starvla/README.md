@@ -719,6 +719,21 @@ python -c "import sys, torch; from safetensors.torch import save_file; s = torch
 library/.venv/bin/python -m physicalai_starvla_policy_plugin.rlinf import rl.safetensors /path/to/runs/starvla /path/to/runs/starvla-rl
 ```
 
+Both commands take `--override KEY=VALUE` (repeatable), with the same rules as the export
+option: the change goes into the config RLinf builds the model from, and into the imported run's
+`config.yaml` and `config.full.yaml`, while the starting run keeps its own. Use it for a published
+checkpoint's compatibility flag, and give `import` the same overrides as `export`: RLinf trained the
+model they build, so the imported run must build it again when exported. The run record lists them
+under `post_training`. The weights cannot show a mismatch, since both variants of such a flag can
+have the same shapes.
+
+Check that RLinf's StarVLA understands the flag. RLinf installs StarVLA's older `starVLA-v1.6`,
+whose DiT takes `interleave_self_attention` but not the newer `use_canonical_forward` alias, and
+silently ignores settings it does not know. For StarVLA's published QwenPI, pass
+`framework.action_model.diffusion_model_cfg.interleave_self_attention=false`: both StarVLA versions
+then build the all-cross-attention DiT, while `use_canonical_forward=false` leaves RLinf's interleaved
+(checked by building the DiT in each).
+
 The import takes the StarVLA weights from under RLinf's `starvla_model.` prefix and leaves out
 RLinf's own parameters (`actor_logstd`, a value head). Every weight must match the starting run in
 name and shape, and keeps the starting run's dtype; the run record notes the source file and its
@@ -933,8 +948,10 @@ package = Engine.get("starvla").export(
 )
 ```
 
-The results below wrote the flag into the converted run's `config.yaml` instead, which the
-packaged config is copied from. With the override, the loaded head had all 36 DiT blocks
+At this plugin's pin, `framework.action_model.diffusion_model_cfg.interleave_self_attention=false` is
+equivalent, and it is the form StarVLA's older `starVLA-v1.6` understands too (see
+[RL post-training with RLinf](#rl-post-training-with-rlinf)). The results below wrote the flag into
+the converted run's `config.yaml` instead, which the packaged config is copied from. With the override, the loaded head had all 36 DiT blocks
 cross-attending, the OpenVINO export traced it (validation max 1.3e-3, cosine 0.9999994, against
 0.014 for the default head), and the card's own setup (StarVLA's unmodified client with `--use_bf16`)
 scored 98/100; the card reports 96.2%.

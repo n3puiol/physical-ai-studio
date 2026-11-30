@@ -389,7 +389,7 @@ def write_package(
         (model / "checkpoints").mkdir(parents=True)
         shutil.copy2(checkpoint, model / "checkpoints" / "model.safetensors")
         shutil.copy2(run_dir / "dataset_statistics.json", model / "dataset_statistics.json")
-        _write_config(run_dir / "config.yaml", model / "config.yaml", parsed_overrides)
+        copy_config(run_dir / "config.yaml", model / "config.yaml", parsed_overrides)
         _copy_backbone(backbone, artifact / folder)
         descriptor = {
             "format_version": 1,
@@ -478,8 +478,8 @@ def _fast_tokenizer(config_yaml: Path) -> Path:
     return folder
 
 
-def _write_config(source: Path, target: Path, overrides: Sequence[tuple[str, Any]]) -> None:
-    """Copy a run's config into its package, with export overrides applied."""
+def copy_config(source: Path, target: Path, overrides: Sequence[tuple[str, Any]]) -> None:
+    """Copy a StarVLA config, with parsed config overrides applied (an exact copy without any)."""
     if not overrides:
         shutil.copy2(source, target)
         return

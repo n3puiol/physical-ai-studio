@@ -143,3 +143,61 @@ def test_pickled_checkpoints_are_refused_unread(run: Path, tmp_path: Path) -> No
     with pytest.raises(ValueError, match="safetensors only"):
         rlinf.import_from_rlinf(pickled, run, tmp_path / "pt-run")
     assert not (tmp_path / "pt-run").exists()
+
+
+FLAG = "framework.action_model.diffusion_model_cfg.use_canonical_forward=false"
+
+
+def test_overrides_reach_rlinfs_config_and_the_imported_run(run: Path, tmp_path: Path) -> None:
+    """RLinf trains the model the override builds; the imported run keeps building it."""
+    import yaml  # ruff: ignore[import-outside-top-level]
+    from physicalai.engine import Engine, Run  # ruff: ignore[import-outside-top-level]
+
+    (run / "config.full.yaml").write_text((run / "config.yaml").read_text())
+    trained_config = (run / "config.yaml").read_text()
+
+    start = rlinf.export_for_rlinf(run, tmp_path / "rlinf", overrides=[FLAG])
+
+    def flag(config: Path) -> object:
+        return yaml.safe_load(config.read_text(encoding="utf-8"))["framework"]["action_model"]["diffusion_model_cfg"][
+            "use_canonical_forward"
+        ]
+
+    assert flag(start.parents[1] / "config.yaml") is False
+    assert (run / "config.yaml").read_text() == trained_config
+    output = rlinf.import_from_rlinf(
+        _rlinf_policy(run, tmp_path / "rl.safetensors"),
+        run,
+        tmp_path / "rl-run",
+        overrides=[FLAG],
+    )
+    assert flag(output / "config.yaml") is False
+    assert flag(output / "config.full.yaml") is False
+    assert json.loads((output / RUN_INFO).read_text())["post_training"]["config_overrides"] == [FLAG]
+    # Exporting the imported run builds the same model without repeating the override.
+    package = Engine.get("starvla").export(
+        Run("starvla", output, output / "final_model" / "model.safetensors"),
+        tmp_path / "pkg",
+    )
+    assert flag(package / ARTIFACT / "model" / "config.yaml") is False
+    assert "config_overrides" not in load_descriptor(package / ARTIFACT)
+
+
+def test_overrides_of_settings_the_runs_are_built_from_are_refused(run: Path, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r"framework\.name"):
+        rlinf.export_for_rlinf(run, tmp_path / "rlinf", overrides=["framework.name=QwenPI"])
+    assert not (tmp_path / "rlinf").exists()
+    trained = _rlinf_policy(run, tmp_path / "rl.safetensors")
+    with pytest.raises(ValueError, match="include_state"):
+        rlinf.import_from_rlinf(trained, run, tmp_path / "rl-run", overrides=["datasets.vla_data.include_state=true"])
+    assert not (tmp_path / "rl-run").exists()
+
+
+def test_the_command_line_takes_repeated_overrides(run: Path, tmp_path: Path) -> None:
+    import yaml  # ruff: ignore[import-outside-top-level]
+
+    rlinf.main(["export", str(run), str(tmp_path / "rlinf"), "--override", FLAG, "--override", "trainer.steps=3"])
+
+    config = yaml.safe_load((tmp_path / "rlinf" / "config.yaml").read_text())
+    assert config["framework"]["action_model"]["diffusion_model_cfg"]["use_canonical_forward"] is False
+    assert config["trainer"]["steps"] == 3
