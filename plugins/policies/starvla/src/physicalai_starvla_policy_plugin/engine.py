@@ -65,6 +65,11 @@ class StarVLAExportOptions:
             Default: ``fp16``.
         image_size: Camera (height, width) the OpenVINO graphs are exported for; ``openvino`` only.
             Default: the training dataset's camera resolution.
+        overrides: ``KEY=VALUE`` changes to the packaged ``config.yaml``, as StarVLA's
+            ``--config_override`` takes them, for example a published checkpoint's compatibility
+            flag. The model is built from the packaged config, so they apply at inference and to
+            the OpenVINO graphs; ``package.json`` records them. Settings the package is built from
+            (framework, backbone, ``include_state``, action horizon, FAST tokenizer) are refused.
     """
 
     backbone_path: str | Path | None = None
@@ -72,6 +77,7 @@ class StarVLAExportOptions:
     unnorm_key: str | None = None
     openvino_weights: str | None = None
     image_size: tuple[int, int] | None = None
+    overrides: Sequence[str] = ()
 
 
 class StarVLAEngine(TrainingEngine):
@@ -223,7 +229,8 @@ class StarVLAEngine(TrainingEngine):
 
         Raises:
             ValueError: If the backend or an option is unsupported, both ``options`` and keyword
-                options are given, a setting is missing, or the run record has other pins.
+                options are given, a setting is missing, the run record has other pins, or a config
+                override is malformed or changes a setting the package is built from.
         """
         selected = "native" if backend is None else backend
         if selected not in {"native", "openvino"}:
@@ -255,8 +262,16 @@ class StarVLAEngine(TrainingEngine):
                 weights=resolved.openvino_weights or "fp16",
                 image_size=resolved.image_size,
                 interpreter=interpreter,
+                overrides=resolved.overrides,
             )
-        return write_package(checkpoint, Path(output_path), backbone=backbone, io=io, unnorm_key=unnorm_key)
+        return write_package(
+            checkpoint,
+            Path(output_path),
+            backbone=backbone,
+            io=io,
+            unnorm_key=unnorm_key,
+            overrides=resolved.overrides,
+        )
 
     @classmethod
     def policies(cls) -> list[str]:

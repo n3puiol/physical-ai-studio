@@ -791,6 +791,15 @@ The options can also be passed as one object, as
 `Engine.get("starvla")` free of plugin imports. Unknown options, both forms at
 once, and OpenVINO-only options on a native export are refused.
 
+`overrides` changes the packaged `config.yaml` with `KEY=VALUE` strings, as
+StarVLA's `--config_override` takes them; values are read as YAML, so `false`
+and `8` are a boolean and a number. The model is built from the packaged
+config, so an override applies at inference and to OpenVINO graphs. The run's
+own config stays as trained, and `package.json` records the overrides under
+`config_overrides`. Settings the package itself is built from are refused: the
+framework name, the backbone path, `include_state`, the action horizon and
+QwenFast's tokenizer path, and any of their parents.
+
 Exports contain a Runtime manifest, trained safetensors, config/statistics, I/O
 mapping, environment pins, and the complete local backbone/processor. This
 intentionally duplicates backbone weights because upstream constructs the base
@@ -909,17 +918,23 @@ StarVLA's published QwenPI was trained with an older DiT in which every block cr
 VLM. Its model card asks for `framework.action_model.diffusion_model_cfg.use_canonical_forward=false`,
 which builds that DiT; without it, StarVLA builds today's interleaved one, and the checkpoint
 succeeds about two times in three on both sides (also 66/100, and 69/100 with `--use_bf16`, through
-StarVLA's unmodified 224-pixel client). The plugin's exports take no config overrides, so set it in
-the run's `config.yaml` before exporting:
+StarVLA's unmodified 224-pixel client). Pass it as an export override:
 
-```yaml
-framework:
-  action_model:
-    diffusion_model_cfg:
-      use_canonical_forward: false
+```python
+package = Engine.get("starvla").export(
+    "/absolute/path/to/Qwen3-VL-PI-LIBERO-4in1-run/final_model/model.safetensors",
+    "exports/qwenpi-libero-openvino",
+    backend="openvino",
+    backbone_path="/absolute/path/to/Qwen3-VL-4B-Instruct",
+    io=io,
+    unnorm_key="franka",
+    image_size=(256, 256),
+    overrides=["framework.action_model.diffusion_model_cfg.use_canonical_forward=false"],
+)
 ```
 
-Both exports read the head from that file. With the override, the loaded head had all 36 DiT blocks
+The results below wrote the flag into the converted run's `config.yaml` instead, which the
+packaged config is copied from. With the override, the loaded head had all 36 DiT blocks
 cross-attending, the OpenVINO export traced it (validation max 1.3e-3, cosine 0.9999994, against
 0.014 for the default head), and the card's own setup (StarVLA's unmodified client with `--use_bf16`)
 scored 98/100; the card reports 96.2%.

@@ -265,6 +265,23 @@ def test_export_options_come_as_keywords_or_one_object(
         engine.StarVLAEngine.export(checkpoint, tmp_path / "partial", backbone_path=backbone, io=io)
 
 
+def test_export_passes_config_overrides_either_way(
+    checkpoint: Path,
+    backbone: Path,
+    io: IoSpec,
+    tmp_path: Path,
+) -> None:
+    settings = {"backbone_path": backbone, "io": io, "unnorm_key": "franka"}
+    override = ["trainer.max_train_steps=40"]
+    by_keywords = engine.StarVLAEngine.export(checkpoint, tmp_path / "kw", **settings, overrides=override)
+    options = engine.StarVLAExportOptions(**settings, overrides=override)
+    by_object = engine.StarVLAEngine.export(checkpoint, tmp_path / "obj", options=options)
+
+    for exported in (by_keywords, by_object):
+        assert load_descriptor(exported / ARTIFACT)["config_overrides"] == override
+        assert "max_train_steps: 40" in (exported / ARTIFACT / "model" / "config.yaml").read_text()
+
+
 @pytest.mark.parametrize(
     "option",
     [{"openvino_weights": "int8"}, {"image_size": (4, 4)}, {"interpreter": "/opt/python"}],

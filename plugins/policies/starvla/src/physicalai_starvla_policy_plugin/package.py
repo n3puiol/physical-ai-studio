@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 from dataclasses import asdict, dataclass, replace
@@ -41,6 +42,20 @@ ACTION_MARKER = "-Action"
 WORLD_MODEL_FOLDERS = {folder: kind for kind, (folder, _pipeline) in WORLD_MODELS.items()}
 # QwenFast packages carry their FAST action tokenizer's data files (never its code) in this folder.
 FAST_DIR = "FAST"
+# Config settings the packager and Runtime decide from: the framework and its environment, the
+# backbone (replaced by the package's folder at inference), whether training used state, the action
+# chunk length, and QwenFast's tokenizer. An export override may not change them or their parents.
+PROTECTED_CONFIG_KEYS = (
+    "framework.name",
+    "framework.qwenvl.base_vlm",
+    "framework.world_model.base_wm",
+    "framework.action_model.action_horizon",
+    "framework.action_model.future_action_window_size",
+    "framework.action_model.past_action_window_size",
+    "framework.action_model.fast_tokenizer_path",
+    "datasets.vla_data.include_state",
+)
+_OVERRIDE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _SLICE_BOUNDS = 2
 
 
@@ -208,6 +223,60 @@ def contained_file(root: Path, relative: object) -> Path:
     return path
 
 
+def parse_config_overrides(overrides: Sequence[str]) -> list[tuple[str, Any]]:
+    """Check ``KEY=VALUE`` config overrides, as StarVLA's ``--config_override`` takes them.
+
+    Keys are dotted paths into the checkpoint's ``config.yaml``; a leading ``--`` is dropped. Values
+    are parsed as YAML, as OmegaConf's dotlist does, so ``false`` and ``8`` are a boolean and an int.
+
+    Returns:
+        ``(key, value)`` pairs in order.
+
+    Raises:
+        TypeError: If the overrides are one string instead of a list.
+        ValueError: If an override is not ``KEY=VALUE`` with a dotted key, or touches a protected key.
+    """
+    import yaml  # ruff: ignore[import-outside-top-level]  # Only needed when overrides are given.
+
+    if isinstance(overrides, str):
+        msg = "Config overrides are a list of KEY=VALUE strings, not one string."
+        raise TypeError(msg)
+    parsed: list[tuple[str, Any]] = []
+    for item in overrides:
+        key, separator, value = item.removeprefix("--").partition("=") if isinstance(item, str) else ("", "", "")
+        if not separator or not _OVERRIDE_KEY.fullmatch(key):
+            msg = f"Config override {item!r} is not KEY=VALUE with a dotted key."
+            raise ValueError(msg)
+        for protected in PROTECTED_CONFIG_KEYS:
+            if key == protected or protected.startswith(f"{key}.") or key.startswith(f"{protected}."):
+                msg = f"Config override {key!r} would change {protected}, which the package is built from."
+                raise ValueError(msg)
+        parsed.append((key, yaml.safe_load(value) if value else ""))
+    return parsed
+
+
+def apply_config_overrides(config: dict[str, Any], overrides: Sequence[tuple[str, Any]]) -> dict[str, Any]:
+    """Set parsed overrides in a loaded config, creating missing parents.
+
+    Returns:
+        The same config, changed in place.
+
+    Raises:
+        ValueError: If a key passes through a setting that is not a mapping.
+    """
+    for key, value in overrides:
+        *parents, leaf = key.split(".")
+        node: Any = config
+        try:
+            for part in parents:
+                node = node.setdefault(part, {})
+            node[leaf] = value
+        except (AttributeError, TypeError) as error:
+            msg = f"Config override {key!r} passes through a setting that is not a mapping in the checkpoint's config."
+            raise ValueError(msg) from error
+    return config
+
+
 def load_descriptor(artifact: Path) -> dict[str, Any]:
     """Read and validate a package before starting its isolated model worker.
 
@@ -244,6 +313,12 @@ def load_descriptor(artifact: Path) -> dict[str, Any]:
         raise ValueError(msg)
     contained_file(artifact, "model/config.yaml")
     contained_file(artifact, "model/dataset_statistics.json")
+    if "config_overrides" in descriptor:
+        overrides = descriptor["config_overrides"]
+        if not isinstance(overrides, list) or not overrides or not all(isinstance(item, str) for item in overrides):
+            msg = "Package config_overrides must be a non-empty list of KEY=VALUE strings."
+            raise ValueError(msg)
+        parse_config_overrides(overrides)
     # A world model is a diffusers folder: model_index.json names its parts.
     contained_file(artifact, f"{backbone}/{'model_index.json' if backbone in WORLD_MODEL_FOLDERS else 'config.json'}")
     if descriptor["policy"] == "QwenFast":
@@ -262,6 +337,7 @@ def write_package(
     backbone: Path,
     io: IoSpec,
     unnorm_key: str,
+    overrides: Sequence[str] = (),
 ) -> Path:
     """Atomically package a local safetensors checkpoint and local backbone for Runtime.
 
@@ -270,6 +346,10 @@ def write_package(
     trained without proprioceptive state (StarVLA's ``include_state``, off by default) gets a
     package that maps none, so Runtime neither requires nor sends it.
 
+    ``overrides`` (``KEY=VALUE``) change the packaged ``config.yaml``, which the worker and the
+    OpenVINO export build the model from; the run's own config is left as trained, and
+    ``package.json`` records them. Settings the package is built from are refused.
+
     Returns:
         Completed Runtime package directory.
 
@@ -277,6 +357,7 @@ def write_package(
         ValueError: If model files, normalization key, or paths are invalid.
         FileExistsError: If the destination already exists.
     """
+    parsed_overrides = parse_config_overrides(overrides)
     checkpoint = checkpoint.expanduser().resolve(strict=True)
     if checkpoint.suffix != ".safetensors" or not checkpoint.is_file():
         msg = "Export needs a local .safetensors checkpoint, not a pickle/.pt file."
@@ -307,8 +388,8 @@ def write_package(
         model = artifact / "model"
         (model / "checkpoints").mkdir(parents=True)
         shutil.copy2(checkpoint, model / "checkpoints" / "model.safetensors")
-        for name in ("config.yaml", "dataset_statistics.json"):
-            shutil.copy2(run_dir / name, model / name)
+        shutil.copy2(run_dir / "dataset_statistics.json", model / "dataset_statistics.json")
+        _write_config(run_dir / "config.yaml", model / "config.yaml", parsed_overrides)
         _copy_backbone(backbone, artifact / folder)
         descriptor = {
             "format_version": 1,
@@ -319,6 +400,8 @@ def write_package(
             "io": asdict(io),
             "backbone": folder,
         }
+        if parsed_overrides:
+            descriptor["config_overrides"] = [item.removeprefix("--") for item in overrides]
         if fast is not None:
             (artifact / FAST_DIR).mkdir()
             for name in FAST_TOKENIZER_FILES:
@@ -393,6 +476,17 @@ def _fast_tokenizer(config_yaml: Path) -> Path:
         msg = "QwenFast packages carry the FAST tokenizer: set the run's framework.action_model.fast_tokenizer_path."
         raise ValueError(msg)
     return folder
+
+
+def _write_config(source: Path, target: Path, overrides: Sequence[tuple[str, Any]]) -> None:
+    """Copy a run's config into its package, with export overrides applied."""
+    if not overrides:
+        shutil.copy2(source, target)
+        return
+    import yaml  # ruff: ignore[import-outside-top-level]  # Only needed when overrides are given.
+
+    config = apply_config_overrides(yaml.safe_load(source.read_text(encoding="utf-8")), overrides)
+    target.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 
 
 def _copy_backbone(source: Path, destination: Path) -> None:

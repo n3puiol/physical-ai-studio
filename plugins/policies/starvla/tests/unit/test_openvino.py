@@ -307,7 +307,9 @@ def _fake_export_worker(
         returncode = exit_code
 
     def run(argv: list[str], **kwargs: object) -> Completed:
-        calls.append((argv, kwargs))
+        # The worker builds the graphs from the staged native package; keep its config for checks.
+        staged_config = Path(argv[argv.index("--artifact") + 1]) / "model" / "config.yaml"
+        calls.append((argv, {**kwargs, "staged_config": staged_config.read_text()}))
         _write_artifact(Path(argv[argv.index("--output") + 1]), descriptor)
         return Completed()
 
@@ -572,3 +574,37 @@ def test_qwenpi_and_qwenoft_convert_in_the_shared_openvino_environment(
     artifact = output / openvino_package.OPENVINO_ARTIFACT
     assert json.loads((artifact / "package.json").read_text())["export_environment"] == spec.provenance()
     assert json.loads((output / "manifest.json").read_text())["policy"]["name"] == framework
+
+
+def test_openvino_export_builds_from_the_overridden_config_and_records_it(
+    tmp_path: Path,
+    checkpoint: Path,
+    backbone: Path,
+    io: IoSpec,
+    descriptor: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    override = "framework.action_model.diffusion_model_cfg.use_canonical_forward=false"
+    calls = _fake_export_worker(descriptor, monkeypatch)
+
+    output = openvino_package.write_openvino_package(
+        checkpoint,
+        tmp_path / "ov",
+        backbone=backbone,
+        io=io,
+        unnorm_key="franka",
+        overrides=[override],
+    )
+
+    assert "use_canonical_forward: false" in calls[0][1]["staged_config"]
+    artifact = output / openvino_package.OPENVINO_ARTIFACT
+    assert openvino_package.load_openvino_descriptor(artifact)["config_overrides"] == [override]
+    with pytest.raises(ValueError, match="would change"):
+        openvino_package.write_openvino_package(
+            checkpoint,
+            tmp_path / "bad",
+            backbone=backbone,
+            io=io,
+            unnorm_key="franka",
+            overrides=["framework.name=QwenPI"],
+        )

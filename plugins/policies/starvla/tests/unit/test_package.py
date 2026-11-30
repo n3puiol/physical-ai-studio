@@ -270,3 +270,113 @@ def test_wan_runs_are_packaged_with_their_wan22_folder(
     assert descriptor["backbone"] == "Wan2.2-TI2V"
     assert package_environment(descriptor) is environments.POLICY_ENVIRONMENTS["WanOFT"]
     assert (package / ARTIFACT / "Wan2.2-TI2V" / "vae" / "config.json").is_file()
+
+
+QWENPI_CONFIG = """framework:
+  name: QwenPI
+  action_model:
+    action_horizon: 8
+    diffusion_model_cfg:
+      interleave_self_attention: true
+trainer:
+  max_train_steps: 20
+"""
+
+
+def test_overrides_change_the_packaged_config_and_are_recorded(
+    tmp_path: Path,
+    checkpoint: Path,
+    backbone: Path,
+    io: IoSpec,
+) -> None:
+    """A published checkpoint's compatibility flag goes into the package, not the run."""
+    import yaml  # ruff: ignore[import-outside-top-level]
+
+    run_config = checkpoint.parents[1] / "config.yaml"
+    run_config.write_text(QWENPI_CONFIG)
+    overrides = [
+        "framework.action_model.diffusion_model_cfg.use_canonical_forward=false",
+        "--datasets.vla_data.data_root_dir=/data/libero",
+        "trainer.max_train_steps=40",
+    ]
+    package = write_package(
+        checkpoint,
+        tmp_path / "out",
+        backbone=backbone,
+        io=io,
+        unnorm_key="franka",
+        overrides=overrides,
+    )
+
+    packaged = yaml.safe_load((package / ARTIFACT / "model" / "config.yaml").read_text())
+    assert packaged["framework"]["action_model"]["diffusion_model_cfg"] == {
+        "interleave_self_attention": True,
+        "use_canonical_forward": False,
+    }
+    assert packaged["datasets"]["vla_data"]["data_root_dir"] == "/data/libero"
+    assert packaged["trainer"]["max_train_steps"] == 40
+    assert run_config.read_text() == QWENPI_CONFIG
+    descriptor = load_descriptor(package / ARTIFACT)
+    assert descriptor["config_overrides"] == [item.removeprefix("--") for item in overrides]
+    # Without overrides, the config is copied as trained and nothing is recorded.
+    plain = write_package(checkpoint, tmp_path / "plain", backbone=backbone, io=io, unnorm_key="franka")
+    assert (plain / ARTIFACT / "model" / "config.yaml").read_text() == QWENPI_CONFIG
+    assert "config_overrides" not in load_descriptor(plain / ARTIFACT)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        (["framework.name=QwenOFT"], "framework.name"),
+        (["framework.qwenvl.base_vlm=/other"], "base_vlm"),
+        (["framework.world_model.base_wm=/other"], "base_wm"),
+        (["datasets.vla_data.include_state=true"], "include_state"),
+        (["framework.action_model.action_horizon=4"], "action_horizon"),
+        (["framework.action_model.future_action_window_size=3"], "future_action_window_size"),
+        (["framework.action_model.fast_tokenizer_path=/fast"], "fast_tokenizer_path"),
+        (["framework.action_model={}"], "would change"),
+        (["datasets=null"], "would change"),
+        (["framework.name.inner=1"], "would change"),
+        (["trainer.max_train_steps"], "KEY=VALUE"),
+        (["=1"], "KEY=VALUE"),
+        (["trainer..steps=1"], "KEY=VALUE"),
+        (["trainer.max_train_steps.inner=1"], "not a mapping"),
+    ],
+)
+def test_overrides_of_settings_the_package_is_built_from_are_refused(
+    tmp_path: Path,
+    checkpoint: Path,
+    backbone: Path,
+    io: IoSpec,
+    overrides: object,
+    match: str,
+) -> None:
+    (checkpoint.parents[1] / "config.yaml").write_text(QWENPI_CONFIG)
+    with pytest.raises(ValueError, match=match):
+        write_package(checkpoint, tmp_path / "out", backbone=backbone, io=io, unnorm_key="franka", overrides=overrides)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("recorded", ["not a list", [], [3], ["framework.name=QwenOFT"]])
+def test_recorded_config_overrides_are_checked(package: Path, recorded: object) -> None:
+    path = package / ARTIFACT / "package.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "config_overrides": recorded}))
+    with pytest.raises(ValueError, match=r"config_overrides|would change"):
+        load_descriptor(path.parent)
+
+
+def test_one_override_string_instead_of_a_list_is_a_type_error(
+    tmp_path: Path,
+    checkpoint: Path,
+    backbone: Path,
+    io: IoSpec,
+) -> None:
+    with pytest.raises(TypeError, match="list of KEY=VALUE"):
+        write_package(
+            checkpoint,
+            tmp_path / "out",
+            backbone=backbone,
+            io=io,
+            unnorm_key="franka",
+            overrides="trainer.max_train_steps=1",
+        )
