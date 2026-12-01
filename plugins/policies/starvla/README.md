@@ -933,15 +933,16 @@ In closed loop on LIBERO-goal, on the 8× A100 machine: StarVLA's LIBERO client 
 per task, seed 7) against StarVLA's own server in float32 on a GPU, and against this plugin's server
 with the fp16 OpenVINO package on one 26-core Xeon Gold 5320 socket. StarVLA's unmodified client
 sends 224-pixel frames, so the packages were exported with `image_size=(224, 224)`; an earlier round
-patched the client to send LIBERO's 256-pixel frames instead, to packages exported for that size:
+patched the client to send LIBERO's 256-pixel frames instead, to packages exported for that size. The
+same 224-pixel packages also ran on an Intel GPU, with the client on that GPU's machine (see below):
 
-| Checkpoint                                        | Client frames | StarVLA's server, GPU | OpenVINO package, CPU |
-| ------------------------------------------------- | ------------- | --------------------- | --------------------- |
-| StarVLA's QwenOFT LIBERO                          | 224, as sent  | 98/100 (16 min)       | 98/100 (31 min)       |
-| StarVLA's QwenPI LIBERO, with its card's override | 224, as sent  | 98/100 (22 min)       | 96/100 (45 min)       |
-| StarVLA's QwenOFT LIBERO                          | 256, patched  | 99/100 (15 min)       | 98/100 (34 min)       |
-| StarVLA's QwenPI LIBERO, with its card's override | 256, patched  | 99/100 (14 min)       | 96/100 (44 min)       |
-| StarVLA's QwenPI LIBERO, without it               | 256, patched  | 65/100 (32 min)       | 68/100 (73 min)       |
+| Checkpoint                                        | Client frames | StarVLA's server, GPU | OpenVINO package, CPU | OpenVINO package, Intel GPU |
+| ------------------------------------------------- | ------------- | --------------------- | --------------------- | --------------------------- |
+| StarVLA's QwenOFT LIBERO                          | 224, as sent  | 98/100 (16 min)       | 98/100 (31 min)       | 98/100 (7 min)              |
+| StarVLA's QwenPI LIBERO, with its card's override | 224, as sent  | 98/100 (22 min)       | 96/100 (45 min)       | 98/100 (9 min)              |
+| StarVLA's QwenOFT LIBERO                          | 256, patched  | 99/100 (15 min)       | 98/100 (34 min)       |                             |
+| StarVLA's QwenPI LIBERO, with its card's override | 256, patched  | 99/100 (14 min)       | 96/100 (44 min)       |                             |
+| StarVLA's QwenPI LIBERO, without it               | 256, patched  | 65/100 (32 min)       | 68/100 (73 min)       |                             |
 
 The four 224-pixel runs ran at once. QwenOFT's package and StarVLA's server differed on two episodes,
 one each way. QwenPI's noise comes from numpy in the package and from PyTorch in StarVLA's server, so
@@ -1006,6 +1007,36 @@ per chunk, against 1.7 s on the same machine's CPU. On three LIBERO-goal frames,
 differed by 7.9e-4 on average (0.4% of the mean action) and by at most 7.4e-3; both were 0.083 from
 the recorded actions on average. GPU inference is not bit-reproducible: a seeded replay after
 `reset()` differed by up to 1e-3.
+
+StarVLA's published QwenOFT and QwenPI (with its card's override), exported for 224-pixel cameras in
+each weight format, ran on the same GPU (32 GB) and its machine's i9-12900K CPU from a Runtime-only
+install: `physicalai` and this plugin, with OpenVINO 2026.5.0 and no PyTorch (the packages were
+exported with OpenVINO 2026.4.1). The frames, inputs, noise and PyTorch actions are those of the
+224-pixel check above. "GPU" compiles with OpenVINO's defaults, as Runtime does, which compute in f16;
+"GPU, f32" adds the compile option `INFERENCE_PRECISION_HINT: f32`:
+
+| Package              | Device   | Per chunk | 10 real frames, vs PyTorch     | Error vs recorded actions |
+| -------------------- | -------- | --------- | ------------------------------ | ------------------------- |
+| QwenOFT fp16, 8.4 GB | GPU      | 0.045 s   | max 1.3e-3, cosine ≥ 0.9999997 | 0.0083                    |
+|                      | GPU, f32 | 0.15 s    | max 6.8e-5                     | 0.0083                    |
+|                      | CPU      | 2.3 s     | max 6.6e-5                     | 0.0083                    |
+| QwenOFT int8, 5.1 GB | GPU      | 0.037 s   | max 5.0e-3, cosine ≥ 0.999993  | 0.0084                    |
+|                      | CPU      | 1.3 s     | max 6.1e-3                     | 0.0084                    |
+| QwenOFT fp32, 17 GB  | GPU      | 0.046 s   | max 1.3e-3                     | 0.0083                    |
+|                      | GPU, f32 | 0.14 s    | max 3.5e-6                     | 0.0083                    |
+|                      | CPU      | 2.2 s     | max 3.9e-6                     | 0.0083                    |
+| QwenPI fp16, 15 GB   | GPU      | 0.13 s    | max 3.8e-3, cosine ≥ 0.9999986 | 0.0107                    |
+|                      | GPU, f32 | 0.27 s    | max 4.2e-3                     | 0.0107                    |
+|                      | CPU      | 4.1 s     | max 4.2e-3                     | 0.0107                    |
+| QwenPI int8, 12 GB   | GPU      | 0.12 s    | max 0.018, cosine ≥ 0.99996    | 0.0108                    |
+|                      | CPU      | 3.3 s     | max 0.018                      | 0.0108                    |
+
+PyTorch's own error against the recorded actions is 0.0083 (QwenOFT) and 0.0107 (QwenPI). QwenPI's
+int8 package stays large because `int8` leaves its 3.35B-parameter head in fp16. Each package compiled
+in 6 to 13 s on the GPU. Replaying a frame on the GPU in f16 differed by up to 9.8e-4, with the f32
+hint by at most 7.2e-7; the int8 packages and the CPU replayed exactly. In closed loop (table above),
+StarVLA's unmodified client ran on the same machine, rendering LIBERO with EGL on the same GPU,
+against this plugin's server with the fp16 packages on the GPU.
 
 The OpenVINO adapter (`starvla_openvino` backend) runs in the Runtime process. It needs only
 `physicalai` and this plugin, imports no PyTorch or StarVLA, and samples noise with numpy: a seed
@@ -1082,7 +1113,9 @@ Install `physicalai` and this plugin (without its `[train]` extra) on the Runtim
 host. On first load, Runtime's `physicalai.isolate` provisions the same worker;
 this requires network access for locked dependencies but not model downloads.
 After preparing it, inference runs offline. Run from a writable cache location
-with a CUDA-compatible NVIDIA driver.
+with a CUDA-compatible NVIDIA driver. OpenVINO packages need neither the worker
+nor CUDA: a Runtime-only install ran them on an Intel GPU (see
+[OpenVINO export](#openvino-export)).
 
 ```python
 import numpy as np
