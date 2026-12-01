@@ -999,7 +999,7 @@ an RTX 3090. INT8 and fp32 packages have not been benchmarked closed-loop. Curre
 - A checkpoint whose head amplifies rounding, such as a barely trained QwenPI, does not validate.
 
 ```python
-model = InferenceModel("exports/starvla-openvino", device="CPU", seed=42)  # or GPU / NPU
+model = InferenceModel("exports/starvla-openvino", device="CPU", seed=42)  # or GPU
 ```
 
 On an Intel GPU (PCI device `0xe223`), the fp16 package of the 10,000-step checkpoint took 0.043 s
