@@ -2,7 +2,7 @@
 
 Train StarVLA **QwenGR00T**, **QwenPI**, **QwenOFT** and **QwenFast** with the upstream trainers, including
 co-training with VLM data, and run exported checkpoints through Physical AI Runtime. StarVLA, PyTorch, Transformers, and its dataset code
-live in a separate locked Python 3.11/CUDA 12.8 environment. Neither the host nor
+live in a separate locked Python 3.11/CUDA 13.2 environment. Neither the host nor
 a Runtime-only install imports `physicalai-train` to perform inference.
 
 This integration supports QwenGR00T, QwenPI, QwenOFT and QwenFast on Qwen3-VL (QwenGR00T, QwenPI and
@@ -26,9 +26,8 @@ From `library/`:
 
 ```bash
 uv sync --extra starvla
-uv run physicalai engine prepare starvla --policy QwenGR00T --accelerator cu128  # shared by every framework but on Qwen3.5
+uv run physicalai engine prepare starvla --policy QwenGR00T --accelerator cu132  # shared by every framework
 uv run physicalai engine prepare starvla --enablement qwengr00t-openvino  # OpenVINO conversion
-uv run physicalai engine prepare starvla --enablement qwen35  # Qwen3.5 backbones (transformers 5)
 uv run physicalai train starvla --help
 ```
 
@@ -36,8 +35,7 @@ Each StarVLA framework maps to a locked worker project under
 `src/physicalai_starvla_policy_plugin/envs/<name>/`, declared in `environments.POLICY_ENVIRONMENTS`
 and mapped through `StarVLAEngine.policy_envs`. Training, export and Runtime pick the environment
 from `framework.name` in the training YAML and the backbone StarVLA loads for
-`framework.qwenvl.base_vlm` (overrides win); Qwen3.5 backbones use their own environment (see
-[Qwen3.5 backbones](#qwen35-backbones)). Frameworks with
+`framework.qwenvl.base_vlm` (overrides win; see [Qwen3.5 backbones](#qwen35-backbones)). Frameworks with
 the same dependencies share a project: QwenPI, QwenOFT, QwenFast and the world-model frameworks use QwenGR00T's `envs/qwengr00t/`, so the engine
 lists and prepares it once. A framework that needs other dependencies gets its own project, so
 frameworks never share a resolution they were not locked for. There is no default environment: a
@@ -52,8 +50,25 @@ checks each entry against its project and lock.
 The shared worker (`envs/qwengr00t/`) locks StarVLA to
 `13d8ad43eb4128554c57227507055ecf9c3a62a2`. Upstream's wheel includes its
 benchmark dataset registries and deployment wrapper. No downstream code patches
-are applied. Transformers 4.57.1 and PyTorch 2.7.1/torchvision 0.22.1 provide the
-Qwen3-VL/CUDA 12.8 combination; these differ from upstream's older requirements.
+are applied to StarVLA. The environment locks PyTorch 2.15.0/torchvision 0.29.2 for CUDA 13.2 (as
+the LeRobot plugin does), transformers 5.10.4, diffusers 0.38.0 and accelerate 1.16.0: the versions
+StarVLA's requirements name (transformers 4.57, accelerate 1.5.2) and the earlier PyTorch 2.7.1 have
+known advisories, which these clear. CUDA 13.2 wheels need an NVIDIA driver for CUDA 13.0 or later
+(580 or newer). torchvision 0.29 removed `torchvision.io.VideoReader`, which StarVLA's
+`torchvision_av` video backend reads with; the bundled configs use its `pyav` backend instead, and
+the training worker switches a config's `torchvision_av` to `pyav`. At LIBERO-goal's frame
+timestamps, `pyav` decoded the same frames bit for bit as `torchvision_av` on torchvision 0.22 (1,046
+frames from 10 videos).
+
+StarVLA's Qwen3-VL code, recipes and published checkpoints use transformers 4.57, and transformers 5
+changed what Qwen3-VL's text model records in `hidden_states`, which StarVLA's action heads read: the
+last entry became the output after the final RMSNorm (it was the last decoder layer's output before
+it), and the DeepStack visual features are added to a copy, so the first layers' entries no longer
+include them. The workers restore 4.57's behaviour for Qwen3-VL (`restore_qwen3_vl_hidden_states`
+in `_worker/starvla_worker_common.py`, checked by `test_hidden_states.py`). Without it, StarVLA's
+published QwenOFT LIBERO checkpoint succeeded in 24 of 100 LIBERO-goal episodes instead of 98.
+Qwen3.5 keeps transformers 5's behaviour, which StarVLA's Qwen3.5 code was written for. The checks rerun
+on these versions are under [After the move to PyTorch 2.15 and transformers 5](#after-the-move-to-pytorch-215-and-transformers-5).
 
 Prepare a **local, materialized** `Qwen/Qwen3-VL-4B-Instruct` backbone, including
 its tokenizer, processor, and safetensors weights. Use a specific Hugging Face
@@ -302,22 +317,14 @@ unit test checks that the files and the pinned hashes agree.
 ## Qwen3.5 backbones
 
 StarVLA also builds QwenGR00T, QwenPI and QwenOFT on Qwen3.5, Qwen's natively multimodal models
-(0.8B to 9B); its own LIBERO QwenPI recipe uses Qwen3.5-0.8B. Qwen3.5 needs transformers 5, while the
-rest of the plugin is locked on transformers 4.57.1, so Qwen3.5 trains and runs in its own worker
-environment, `envs/qwen35`, which the engine declares as the enablement `qwen35`:
+(0.8B to 9B); its own LIBERO QwenPI recipe uses Qwen3.5-0.8B. Qwen3.5 needs transformers 5 (StarVLA
+suggests 5.3.0), which the shared environment locks, so it trains and runs there; the engine lists
+the frameworks validated on it as the enablement `qwen35`.
 
-```bash
-uv run physicalai engine prepare starvla --enablement qwen35
-```
-
-Its lock is the Qwen3-VL lock with transformers 5.10.4 and huggingface-hub 1.33.0, plus three small
-dependencies of transformers; every other package keeps its version. StarVLA suggests transformers
-5.3.0; 5.10.4 also clears that release's three known advisories.
-
-The engine picks the environment as StarVLA picks the VLM: a `framework.qwenvl.base_vlm` whose path
-contains `Qwen3.5` (and not `Qwen3-VL`, which StarVLA checks first) trains in `qwen35`, and the
+The engine detects the backbone as StarVLA picks the VLM: a `framework.qwenvl.base_vlm` whose path
+contains `Qwen3.5` (and not `Qwen3-VL`, which StarVLA checks first) is a Qwen3.5 backbone, and the
 training worker checks that the backbone's `config.json` says `qwen3_5`. Packages keep the backbone
-in a `Qwen3.5` folder and record the `qwen35` pins, so Runtime runs them in the same environment.
+in a `Qwen3.5` folder.
 
 Not supported on Qwen3.5: QwenFast, which needs a Qwen3.5 backbone with StarVLA's action tokens that
 StarVLA does not publish; co-training, whose VLM data loader expects Qwen3-VL; and the OpenVINO
@@ -356,7 +363,7 @@ Verified on one RTX 3090 with Qwen3.5-0.8B, 20 LIBERO-goal steps each through th
 | QwenPI    | everything (`qwenpi_libero_qwen35.yaml`) | 29 s | 14.7 GB    | 1.49 → 1.47 | exact, 0.57 s per chunk |
 | QwenOFT   | action MLP (VLM frozen)                  | 15 s | 3.1 GB     | 0.67 → 0.41 | exact, 0.64 s per chunk |
 
-Each run recorded the `qwen35` pins, each package held a `Qwen3.5` folder, Runtime matched StarVLA's
+Each run recorded its environment's pins, each package held a `Qwen3.5` folder, Runtime matched StarVLA's
 own `predict_action` exactly (maximum absolute difference `0.0`) on a real frame and repeated it
 exactly after a reset, and an OpenVINO export of the QwenGR00T run was refused. QwenPI starts near
 1.5 here, against about 5,200 at initialisation on Qwen3-VL (see [QwenPI](#qwenpi)), so that scale
@@ -635,11 +642,11 @@ StarVLA, decides this.
 
 Verified on two RTX 3090s, 20 LIBERO-goal steps each through the engine:
 
-| Run                                            | GPUs | Time | GPU memory       | Runtime vs StarVLA |
-| ---------------------------------------------- | ---- | ---- | ---------------- | ------------------ |
-| QwenGR00T on Qwen3-VL-2B, VLM frozen           | 2    | 28 s | 10.9 GB on each  | exact              |
-| the same run                                   | 1    | 18 s | 8.1 GB           | exact              |
-| QwenPI on Qwen3.5-0.8B, whole model (`qwen35`) | 2    | 43 s | 17.9 and 17.4 GB | exact              |
+| Run                                  | GPUs | Time | GPU memory       | Runtime vs StarVLA |
+| ------------------------------------ | ---- | ---- | ---------------- | ------------------ |
+| QwenGR00T on Qwen3-VL-2B, VLM frozen | 2    | 28 s | 10.9 GB on each  | exact              |
+| the same run                         | 1    | 18 s | 8.1 GB           | exact              |
+| QwenPI on Qwen3.5-0.8B, whole model  | 2    | 43 s | 17.9 and 17.4 GB | exact              |
 
 Twenty steps are mostly start-up (one model load per GPU and the process group), so these runs check
 correctness, not speed; on two GPUs each step trains on twice the samples. Each GPU also needs more
@@ -655,10 +662,10 @@ steps each through the engine with the bundled smoke configs:
 
 | Run                                      | Time   | GPU memory, each | Runtime vs StarVLA |
 | ---------------------------------------- | ------ | ---------------- | ------------------ |
-| QwenGR00T on Qwen3.5-0.8B (`qwen35`)     | 188 s¹ | 5.9 GB           | exact              |
+| QwenGR00T on Qwen3.5-0.8B                | 188 s¹ | 5.9 GB           | exact              |
 | QwenPI on Qwen3-VL-2B                    | 55 s   | 22.0 GB          | exact              |
 | QwenOFT on Qwen3-VL-4B                   | 42 s   | 18.6 GB          | exact              |
-| QwenOFT on Qwen3.5-0.8B (`qwen35`)       | 26 s   | 4.2 GB           | exact              |
+| QwenOFT on Qwen3.5-0.8B                  | 26 s   | 4.2 GB           | exact              |
 | QwenFast on Qwen3-VL-4B-Instruct-Action  | 36 s   | 18.2 GB          | exact              |
 | CosmoPredict2GR00T on Cosmos-Predict2-2B | 47 s   | 28.7 GB          | exact              |
 | CosmoPredict2OFT on Cosmos-Predict2-2B   | 47 s   | 28.3 GB          | exact              |
@@ -667,7 +674,7 @@ steps each through the engine with the bundled smoke configs:
 | WanOFT on Wan2.2-TI2V-5B                 | 69 s   | 43–45 GB         | exact              |
 | WanPI on Wan2.2-TI2V-5B                  | 127 s  | 61–63 GB         | exact              |
 
-¹ Including the first preparation of the `qwen35` environment on that machine.
+¹ Including the first preparation of Qwen3.5's environment, then separate, on that machine.
 
 Every GPU trained, rank 0 reported every step in order, each package held its backbone, its
 environment's pins and no Python, and each repeated its actions exactly after a reset. Cancelling a
@@ -826,7 +833,7 @@ Materialize Hugging Face cache symlinks before export.
 ## OpenVINO export
 
 `export(run, out, backend="openvino")` converts a QwenGR00T, QwenPI or QwenOFT checkpoint on a Qwen3-VL backbone on CPU in a second locked
-environment, `envs/qwengr00t-openvino/`: the training project plus OpenVINO 2026.4.1 and NNCF, with
+environment, `envs/qwengr00t-openvino/`: the training project plus OpenVINO 2026.5.0 and NNCF, with
 every shared package at the same locked version. Adding the converter never changes the training
 pins. The three frameworks share that environment, as they share the training one. QwenFast, the
 world-model frameworks and Qwen3.5 backbones export native packages only, and an OpenVINO export of
@@ -1204,3 +1211,42 @@ uv run --no-sync pytest ../plugins/policies/starvla/tests/integration -q
 The observation NPZ contains `front`, `wrist`, `state`, and scalar string `task`
 arrays. Optional `PHYSICALAI_STARVLA_CONFIG`, `PHYSICALAI_STARVLA_IO`, and
 `PHYSICALAI_STARVLA_UNNORM_KEY` select a different registered dataset setup.
+
+### After the move to PyTorch 2.15 and transformers 5
+
+Unless they say otherwise, the measurements in this README were taken with PyTorch 2.7.1 for CUDA
+12.8, transformers 4.57.1, diffusers 0.35 and accelerate 1.5.2. After the workers moved to the
+current versions, these were rerun on the A100 machine (NVIDIA driver 580.178.04):
+
+- **StarVLA's published LIBERO checkpoints** (QwenOFT, and QwenPI with its card's override): on the
+  10 real 224-pixel LIBERO-goal frames of the [OpenVINO checks](#openvino-export), with the same
+  noise, PyTorch's normalized actions equal those of the old versions within 6e-7 (QwenOFT; nine
+  frames identical) and 1.8e-6 (QwenPI). In closed loop through the bridge with native packages
+  (100 LIBERO-goal episodes each, StarVLA's unmodified client, 224 pixels), QwenOFT and QwenPI
+  each succeeded in 97 (98 and 98 before; runs vary by about two episodes).
+- **OpenVINO**: their 224-pixel fp16 packages, exported with OpenVINO 2026.5.0, passed the export's
+  validation; on the 10 frames they are within 5.2e-4 (QwenOFT) and 3.9e-3 (QwenPI) of PyTorch.
+- **Training** on four A100s, 20 LIBERO-goal steps each through the engine, every row's package
+  matching StarVLA exactly through Runtime and repeating after a reset, as in
+  [Multi-GPU training](#multi-gpu-training) (Cosmos-Predict2, whose backbone is gated, was not rerun):
+
+  | Run                                     | Time  | GPU memory, each |
+  | --------------------------------------- | ----- | ---------------- |
+  | QwenGR00T on Qwen3.5-0.8B               | 34 s  | 5.4–5.9 GB       |
+  | QwenPI on Qwen3-VL-2B                   | 48 s  | 12.7 GB          |
+  | QwenOFT on Qwen3-VL-4B                  | 39 s  | 11.2–11.9 GB     |
+  | QwenOFT on Qwen3.5-0.8B                 | 27 s  | 3.4 GB           |
+  | QwenFast on Qwen3-VL-4B-Instruct-Action | 38 s  | 10.9–11.6 GB     |
+  | WanGR00T on Wan2.2-TI2V-5B              | 73 s  | 25.5–27.4 GB     |
+  | WanOFT on Wan2.2-TI2V-5B                | 72 s  | 26.1–28.0 GB     |
+  | WanPI on Wan2.2-TI2V-5B                 | 118 s | 39.9–41.9 GB     |
+
+  Cancelling a four-GPU WanGR00T run after step 5 stopped every rank after step 6, 4.5 seconds after
+  the request, with no rank left and the GPUs free.
+
+- **Co-training** on one A100 with the [question-answering set](#co-training-with-vlm-data): QwenPI
+  (38 s, 12.5 GB), QwenOFT (20 s, 6.6 GB) and QwenFast (27 s, 11.5 GB) each reported the action and
+  VLM losses for 20 steps and matched StarVLA exactly through Runtime.
+- **FAST**: the plugin's tokenizer loader and transformers 4.57's `AutoProcessor` encoded 600 action
+  chunks to the same 18,137 tokens and decoded them, and 200 random token sequences, identically.
+- **Video**: see the `pyav` note in [Install and prepare](#install-and-prepare).

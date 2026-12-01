@@ -33,6 +33,7 @@ def train_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNames
     monkeypatch.setattr(worker, "EventChannel", lambda: SimpleNamespace(send=events.append, enabled=False))
     monkeypatch.setattr(worker, "identity", lambda: {"framework": "starvla", "package": "starvla", "version": "1.0.1"})
     monkeypatch.setattr(worker, "restrict_remote_code", lambda: None)
+    monkeypatch.setattr(worker, "restore_qwen3_vl_hidden_states", lambda: None)
     monkeypatch.setattr(worker, "start_cancel_listener", lambda: cancelled)
     monkeypatch.setenv("PHYSICALAI_STARVLA_PROVENANCE", json.dumps(environments.QWENGR00T.provenance()))
     monkeypatch.setenv("PHYSICALAI_STARVLA_FRAMEWORK", "QwenGR00T")
@@ -91,6 +92,14 @@ def test_training_events_and_record(train_worker: SimpleNamespace) -> None:
     assert record["environment"] == environments.QWENGR00T.provenance()
     assert record["unnorm_key"] == "franka"
     assert (output / "config.yaml").read_text() == "full config"
+
+
+@pytest.mark.parametrize(("configured", "used"), [("torchvision_av", "pyav"), ("pyav", "pyav"), ("decord", "decord")])
+def test_torchvision_av_videos_decode_with_pyav(train_worker: SimpleNamespace, configured: str, used: str) -> None:
+    # torchvision 0.29 has no VideoReader, which StarVLA's torchvision_av backend needs.
+    train_worker.cfg.datasets.vla_data.video_backend = configured
+    train_worker.worker.train(["--config_yaml", "unused.yaml"])
+    assert train_worker.cfg.datasets.vla_data.video_backend == used
 
 
 def test_dotlist_overrides_are_not_silently_discarded(train_worker: SimpleNamespace) -> None:
@@ -153,6 +162,7 @@ def test_inference_refuses_a_checkpoint_of_another_framework(
     del train_worker
     worker = importlib.import_module("starvla_infer_worker")
     monkeypatch.setattr(worker, "restrict_remote_code", lambda: None)
+    monkeypatch.setattr(worker, "restore_qwen3_vl_hidden_states", lambda: None)
     config = SimpleNamespace(framework=SimpleNamespace(name="QwenPI"))
     for module, value in {
         "omegaconf": SimpleNamespace(OmegaConf=SimpleNamespace(load=lambda _: config)),
@@ -356,7 +366,7 @@ def test_a_qwen35_backbone_trains_in_the_environment_chosen_for_it(
     qwen35 = _qwen35(tmp_path)
     qwen3_vl = train_worker.cfg.framework.qwenvl.base_vlm
     train_worker.cfg.framework.qwenvl.base_vlm = str(qwen35)
-    # The Qwen3-VL environment (transformers 4) refuses it, as StarVLA's Qwen3.5 wrapper needs transformers 5.
+    # Unless the host chose the Qwen3.5 backbone type, the worker refuses it.
     with pytest.raises(ValueError, match="Use a local Qwen3-VL backbone"):
         train_worker.worker.train(["--config_yaml", "unused.yaml"])
 
@@ -614,6 +624,7 @@ def test_world_model_packages_load_their_backbone_as_the_world_model(
     del train_worker
     worker = importlib.import_module("starvla_infer_worker")
     monkeypatch.setattr(worker, "restrict_remote_code", lambda: None)
+    monkeypatch.setattr(worker, "restore_qwen3_vl_hidden_states", lambda: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     config = SimpleNamespace(framework=SimpleNamespace(name="CosmoPredict2GR00T"))
     wrapper = Mock(side_effect=RuntimeError("wrapper built"))

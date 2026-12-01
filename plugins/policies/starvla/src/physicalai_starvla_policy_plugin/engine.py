@@ -41,13 +41,12 @@ OPENVINO_ENABLEMENT = Enablement(
     upstream=f"https://github.com/starVLA/starVLA@{environments.QWENGR00T_OPENVINO.revision} + OpenVINO and NNCF",
     env=environments.QWENGR00T_OPENVINO.worker_env(),
 )
-# Qwen3.5 backbones train and run in their own environment (transformers 5); the engine picks it
-# when StarVLA would load Qwen3.5 for framework.qwenvl.base_vlm.
+# Qwen3.5 backbones (framework.qwenvl.base_vlm) train and run in the frameworks' own environment;
+# the plugin validated them for QwenGR00T, QwenPI and QwenOFT.
 QWEN35_ENABLEMENT = Enablement(
-    name=environments.QWENGR00T_QWEN35.name,
+    name="qwen35",
     provides={policy: {"backbone": (environments.QWEN35_BACKBONE,)} for policy in environments.QWEN35_ENVIRONMENTS},
-    upstream=f"https://github.com/starVLA/starVLA@{environments.QWENGR00T_QWEN35.revision} on transformers 5",
-    env=environments.QWENGR00T_QWEN35.worker_env(),
+    upstream=f"https://github.com/starVLA/starVLA@{environments.QWENGR00T_QWEN35.revision}",
 )
 
 
@@ -84,8 +83,8 @@ class StarVLAEngine(TrainingEngine):
     """Train StarVLA frameworks in per-framework worker environments and export them for Runtime.
 
     Each framework (``framework.name`` in the training YAML) maps to its own locked environment in
-    ``policy_envs``; a Qwen3.5 backbone (``framework.qwenvl.base_vlm``) uses the ``qwen35``
-    enablement's environment instead. There is no default environment: an unlisted framework is
+    ``policy_envs``; the ``qwen35`` enablement lists the frameworks validated on a Qwen3.5 backbone
+    (``framework.qwenvl.base_vlm``). There is no default environment: an unlisted framework is
     rejected rather than run with another framework's dependencies.
     """
 
@@ -191,7 +190,7 @@ class StarVLAEngine(TrainingEngine):
             spec.worker_env(),
             argv,
             device="cuda",
-            accelerator="cu128",
+            accelerator=environments.ACCELERATOR,
             hooks=hooks,
             interpreter=interpreter,
             extra_env=variables,

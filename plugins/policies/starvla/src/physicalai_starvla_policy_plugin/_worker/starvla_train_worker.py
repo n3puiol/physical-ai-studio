@@ -46,6 +46,7 @@ from starvla_worker_common import (
     dispatched_world_model,
     finite_metrics,
     identity,
+    restore_qwen3_vl_hidden_states,
     restrict_remote_code,
     start_cancel_listener,
     unsupported_backbone,
@@ -175,6 +176,7 @@ def _load_config(config_yaml: str, overrides: list[str]) -> tuple[Any, Path, boo
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     restrict_remote_code()
+    restore_qwen3_vl_hidden_states()
     from omegaconf import OmegaConf
     from starVLA.model.framework.share_tools import apply_config_compat
 
@@ -183,6 +185,12 @@ def _load_config(config_yaml: str, overrides: list[str]) -> tuple[Any, Path, boo
         OmegaConf.from_dotlist([token.removeprefix("--") for token in overrides]),
     )
     cfg = apply_config_compat(cfg)
+    # StarVLA's torchvision_av video backend reads with torchvision.io.VideoReader, which torchvision 0.29
+    # removed. Its pyav backend decodes the same frames at the dataset's frame timestamps (checked
+    # bit for bit on LIBERO-goal against torchvision_av on torchvision 0.22).
+    vla_data = getattr(cfg.datasets, "vla_data", None)
+    if vla_data is not None and getattr(vla_data, "video_backend", None) == "torchvision_av":
+        vla_data.video_backend = "pyav"
     cotraining = getattr(cfg.datasets, "vlm_data", None) is not None
     # The host chose this worker environment for one framework; refuse a config for another.
     expected = os.environ.get("PHYSICALAI_STARVLA_FRAMEWORK")

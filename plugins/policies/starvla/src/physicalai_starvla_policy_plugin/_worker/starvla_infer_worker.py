@@ -20,6 +20,7 @@ import starvla_worker_protocol as protocol
 from starvla_worker_common import (
     WORLD_MODELS,
     identity,
+    restore_qwen3_vl_hidden_states,
     restrict_remote_code,
     trained_with_state,
     use_fast_tokenizer,
@@ -38,6 +39,7 @@ class Policy:
             ValueError: If model metadata, device, or robot mapping is unsupported.
         """
         restrict_remote_code()
+        restore_qwen3_vl_hidden_states()
         import torch
         from deployment.model_server.policy_wrapper import PolicyServerWrapper
         from omegaconf import OmegaConf

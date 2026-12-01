@@ -34,7 +34,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import starvla_openvino_pipeline as pipeline
-from starvla_worker_common import trained_with_state
+from starvla_worker_common import restore_qwen3_vl_hidden_states, trained_with_state
 
 # Largest acceptable |OpenVINO - PyTorch| on normalized actions, and smallest cosine, per weight format.
 TOLERANCE = {"fp32": (1e-3, 0.99999), "fp16": (5e-2, 0.9999), "int8": (1e-1, 0.999)}
@@ -178,14 +178,14 @@ def build_modules(torch: Any, framework: Any, grid: Any, *, with_state: bool, po
             self.register_buffer("grid", grid, persistent=False)
 
         def forward(self, pixel_values: Any) -> Any:
-            embeds, deepstack = self.visual(pixel_values, grid_thw=self.grid)
-            return (embeds, *deepstack)
+            vision = self.visual(pixel_values, grid_thw=self.grid)
+            return (vision.pooler_output, *vision.deepstack_features)
 
     # StarVLA conditions on hidden_states[-1]: the last decoder layer before the final RMSNorm.
     text.norm = torch.nn.Identity()
     # DeepStack features arrive dense (zero off image tokens) instead of boolean-index assignment.
-    # In place, as transformers does: the hidden states it records for the first layers then
-    # include the features, and QwenPI's DiT attends to those layers.
+    # In place, as StarVLA's Qwen3-VL runs it (restore_qwen3_vl_hidden_states): the hidden states
+    # recorded for the first layers then include the features, and QwenPI's DiT attends to those layers.
     text._deepstack_process = lambda hidden, _mask, dense: hidden.add_(dense)
 
     class Text(torch.nn.Module):
@@ -366,6 +366,7 @@ def load(export: Export) -> None:
     Raises:
         ExportError: If the checkpoint or mapping has no OpenVINO export.
     """
+    restore_qwen3_vl_hidden_states()
     from deployment.model_server.policy_norm_processor import _resolve_robot_type
     from deployment.model_server.policy_wrapper import PolicyServerWrapper
     from omegaconf import OmegaConf
@@ -499,7 +500,8 @@ def reference(export: Export) -> None:  # ruff: ignore[too-many-locals]  # One l
         layers = pi_layers(framework, export.policy)
         native_states = interface(**inputs, output_hidden_states=True, return_dict=True).hidden_states
         native_hidden = torch.stack(native_states[-layers:]) if layers else native_states[-1]
-        image_embeds, deepstack = vlm.visual(inputs["pixel_values"], grid_thw=grid)
+        vision = vlm.visual(inputs["pixel_values"], grid_thw=grid)
+        image_embeds, deepstack = vision.pooler_output, vision.deepstack_features
         ids = inputs["input_ids"]
         embeds = vlm.get_input_embeddings()(ids)
         image_mask = (ids == vlm.config.image_token_id).unsqueeze(-1).expand_as(embeds)
@@ -507,7 +509,12 @@ def reference(export: Export) -> None:  # ruff: ignore[too-many-locals]  # One l
         dense = torch.zeros((len(deepstack), *embeds.shape))
         for index, features in enumerate(deepstack):
             dense[index] = dense[index].masked_scatter(image_mask, features)
-        position_ids, _ = vlm.get_rope_index(ids, grid, None, attention_mask=inputs["attention_mask"])
+        position_ids, _ = vlm.get_rope_index(
+            ids,
+            inputs["mm_token_type_ids"],
+            grid,
+            attention_mask=inputs["attention_mask"],
+        )
         head = framework.action_model
         torch.manual_seed(1)
         native_actions = framework.predict_action(examples=[example])["normalized_actions"]

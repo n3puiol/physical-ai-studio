@@ -84,18 +84,47 @@ def _fast_folder(root: Path) -> Path:
 
 
 def test_fast_tokenizer_replaces_starvlas_hard_coded_location(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    class Tokenizer:  # ruff: ignore[class-as-data-structure]  # Mirrors upstream's default argument.
+    class Module:  # Stands in for torch.nn.Module.
+        def __init__(self) -> None:
+            self.initialized = True
+
+    class Tokenizer(Module):  # Mirrors upstream: AutoProcessor from a hard-coded relative folder.
         def __init__(self, fast_tokenizer_name: str = "playground/Pretrained_models/fast") -> None:
-            self.name = fast_tokenizer_name
+            super().__init__()
+            self.fast_tokenizer = ("AutoProcessor", fast_tokenizer_name)
 
     module = SimpleNamespace(Fast_Action_Tokenizer=Tokenizer)
     monkeypatch.setitem(sys.modules, "starVLA.model.modules.action_model.fast_ActionHeader", module)
+    monkeypatch.setattr(common, "load_fast_processor", lambda folder: ("plugin", folder))
     folder = _fast_folder(tmp_path / "fast")
 
     common.use_fast_tokenizer(folder)
 
-    assert Tokenizer().name == str(folder)
+    tokenizer = Tokenizer()
+    assert tokenizer.initialized
+    assert tokenizer.fast_tokenizer == ("plugin", folder)
+    assert Tokenizer(str(tmp_path / "other")).fast_tokenizer == ("plugin", tmp_path / "other")
     with pytest.raises(ValueError, match="missing"):
         common.use_fast_tokenizer(tmp_path)
     with pytest.raises(ValueError, match="absolute"):
         common.use_fast_tokenizer(Path("fast"))
+
+
+@pytest.mark.usefixtures("worker_path")
+def test_the_fast_processor_loads_its_tokenizer_from_the_folder(tmp_path: Path) -> None:
+    # transformers 5 looks for a bpe_tokenizer subfolder, which FAST's folder does not have.
+    for module in ("transformers", "scipy"):
+        pytest.importorskip(module)
+    tokenizers = pytest.importorskip("tokenizers")
+
+    vocab = {chr(0x100 + index): index for index in range(64)}
+    tokenizers.Tokenizer(tokenizers.models.BPE(vocab=vocab, merges=[])).save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "tokenizer_config.json").write_text('{"tokenizer_class": "PreTrainedTokenizerFast"}')
+    (tmp_path / "processor_config.json").write_text('{"scale": 10, "vocab_size": 64, "min_token": -32}')
+
+    processor = common.load_fast_processor(tmp_path)
+
+    assert type(processor).__name__ == "UniversalActionProcessor"
+    assert Path(sys.modules[type(processor).__module__].__file__).parent == REMOTE_CODE / "fast"
+    assert (processor.scale, processor.vocab_size, processor.min_token) == (10, 64, -32)
+    assert processor.bpe_tokenizer.convert_tokens_to_ids(chr(0x105)) == 5

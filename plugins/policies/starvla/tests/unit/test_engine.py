@@ -34,7 +34,7 @@ def test_entry_point_and_pins() -> None:
         "WanPI",
     ]
     assert env.pinned().base_version == "1.0.1"
-    assert env.accelerators == ("cu128",)
+    assert env.accelerators == ("cu132",)
     assert len(environments.QWENGR00T.provenance()["lock_sha256"]) == 64
     assert len(environments.QWENGR00T.revision) == 40
 
@@ -63,7 +63,7 @@ def test_duplicated_pins_agree(spec: environments.PolicyEnvironment) -> None:
         assert env.name == spec.name
         assert str(env.pinned()) == spec.version
         # Training (engine) and Runtime (isolate) must resolve to one cached worker environment.
-        assert to_isolate_environment(env, "cu128").key() == spec.environment.key()
+        assert to_isolate_environment(env, "cu132").key() == spec.environment.key()
 
 
 def test_openvino_export_environment_only_adds_the_converter() -> None:
@@ -83,7 +83,7 @@ def test_openvino_export_environment_only_adds_the_converter() -> None:
 def test_frameworks_with_the_same_dependencies_share_one_environment_and_there_is_no_default() -> None:
     assert engine.StarVLAEngine.env is None
     # QwenPI shares QwenGR00T's locked project, so the engine lists (and prepares) it once.
-    assert [env.name for env in engine.StarVLAEngine.environments()] == ["qwengr00t", "qwengr00t-openvino", "qwen35"]
+    assert [env.name for env in engine.StarVLAEngine.environments()] == ["qwengr00t", "qwengr00t-openvino"]
     assert engine.StarVLAEngine.environment_for_policy("QwenPI") == engine.StarVLAEngine.environment_for_policy(
         "QwenGR00T",
     )
@@ -194,7 +194,7 @@ def test_headless_settings_are_overridden_by_studio(
     assert "trainer.max_train_steps=20" in args[1]
     assert kwargs["extra_env"]["CUDA_VISIBLE_DEVICES"] == "2"
     assert kwargs["extra_env"]["PHYSICALAI_STARVLA_FRAMEWORK"] == framework
-    assert kwargs["accelerator"] == "cu128"
+    assert kwargs["accelerator"] == "cu132"
 
 
 @pytest.mark.parametrize(
@@ -400,7 +400,7 @@ def test_openvino_export_is_an_enablement_with_its_own_environment() -> None:
     assert set(capabilities.export_formats) == {"native", "openvino"}
     assert set(capabilities.enablements) == {environments.QWENGR00T_OPENVINO.name, "qwen35"}
     assert export.worker == environments.OPENVINO_EXPORT_WORKER
-    assert to_isolate_environment(export, "cu128").key() == environments.QWENGR00T_OPENVINO.environment.key()
+    assert to_isolate_environment(export, "cu132").key() == environments.QWENGR00T_OPENVINO.environment.key()
 
 
 @pytest.mark.parametrize(
@@ -467,31 +467,21 @@ def test_runtime_only_installs_prepare_through_isolate(monkeypatch: pytest.Monke
     assert calls == [environments.QWENGR00T.environment]
 
 
-def test_qwen35_environment_only_moves_transformers() -> None:
-    """The Qwen3.5 project is the Qwen3-VL one on transformers 5; every other shared package keeps its version."""
-    locks = [
-        {p["name"]: p["version"] for p in tomllib.loads((Path(str(s.project)) / "uv.lock").read_text())["package"]}
-        for s in (environments.QWENGR00T, environments.QWENGR00T_QWEN35)
-    ]
-    shared = set(locks[0]) & set(locks[1])
-    assert {name for name in shared if locks[0][name] != locks[1][name]} == {"transformers", "huggingface-hub"}
-    assert locks[1]["transformers"] == "5.10.4"
-    assert set(locks[0]) - set(locks[1]) == {"physicalai-starvla-worker"}
-    assert set(locks[1]) - set(locks[0]) <= {
-        "physicalai-starvla-qwen35-worker",
-        "typer",
-        "shellingham",
-        "annotated-doc",
-    }
-
-
-def test_qwen35_is_an_enablement_with_its_own_environment() -> None:
-    env = engine.StarVLAEngine.environment("qwen35")
-    assert env.name == "qwen35"
-    assert to_isolate_environment(env, "cu128").key() == environments.QWENGR00T_QWEN35.environment.key()
-    assert env.pinned() == engine.StarVLAEngine.environment_for_policy("QwenGR00T").pinned()
+def test_qwen35_backbones_use_the_frameworks_environment() -> None:
+    """StarVLA's Qwen3.5 wrapper needs transformers 5, which the shared environment locks."""
+    lock = tomllib.loads((Path(str(environments.QWENGR00T.project)) / "uv.lock").read_text())
+    (transformers,) = [package["version"] for package in lock["package"] if package["name"] == "transformers"]
+    assert int(transformers.split(".")[0]) >= 5
     # QwenPI and QwenOFT share it; QwenFast needs a Qwen3.5 "-Action" backbone StarVLA does not publish.
-    assert {spec.name for spec in environments.QWEN35_ENVIRONMENTS.values()} == {"qwen35"}
+    assert set(environments.QWEN35_ENVIRONMENTS) == {"QwenGR00T", "QwenPI", "QwenOFT"}
+    for spec in environments.QWEN35_ENVIRONMENTS.values():
+        assert spec.environment.key() == environments.QWENGR00T.environment.key()
+        assert spec.provenance() == environments.QWENGR00T.provenance()
+    (enablement,) = [item for item in engine.StarVLAEngine.enablements if item.name == "qwen35"]
+    assert enablement.env is None
+    assert set(enablement.provides) == set(environments.QWEN35_ENVIRONMENTS)
+    with pytest.raises(ValueError, match="no enablement environment 'qwen35'"):
+        engine.StarVLAEngine.environment("qwen35")
     assert engine.StarVLAEngine.capabilities("QwenFast").enablements == ()
     with pytest.raises(ValueError, match=r"'QwenFast' has no Qwen3\.5 environment; Qwen3\.5 supports"):
         environments.for_policy("QwenFast", "qwen3_5")
@@ -515,7 +505,7 @@ def test_the_backbone_type_follows_starvlas_vlm_dispatch(base_vlm: str | None, e
 
 
 @pytest.mark.parametrize("framework", ["QwenGR00T", "QwenPI", "QwenOFT"])
-def test_qwen35_backbones_train_in_their_environment(
+def test_qwen35_backbones_train_with_their_backbone_type(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     framework: str,
@@ -539,14 +529,14 @@ def test_qwen35_backbones_train_in_their_environment(
     engine.StarVLAEngine.cli(["--config_yaml", str(config), override])
 
     args, kwargs = runner.call_args
-    assert args[0].name == "qwen35"
+    assert args[0].name == "qwengr00t"
     assert kwargs["extra_env"]["PHYSICALAI_STARVLA_BACKBONE"] == "qwen3_5"
     assert kwargs["extra_env"]["PHYSICALAI_STARVLA_PROVENANCE"] == json.dumps(
         environments.QWENGR00T_QWEN35.provenance(),
     )
     assert prepared.call_args.args[0] is environments.QWEN35_ENVIRONMENTS[framework]
     assert call.call_args.kwargs["env"]["PHYSICALAI_STARVLA_BACKBONE"] == "qwen3_5"
-    # Without the override, the config's Qwen3-VL backbone keeps the default environment.
+    # Without the override, the worker is told to expect the config's Qwen3-VL backbone.
     engine.StarVLAEngine.run({"config_yaml": str(config)}, dataset=tmp_path, output_dir=tmp_path / "vl", device="cuda")
     assert runner.call_args.args[0].name == "qwengr00t"
     assert runner.call_args.kwargs["extra_env"]["PHYSICALAI_STARVLA_BACKBONE"] == "qwen3_vl"
@@ -576,7 +566,7 @@ def test_export_from_a_qwen35_run(checkpoint: Path, io: IoSpec, tmp_path: Path) 
     root = checkpoint.parents[1]
     (root / "io.json").write_text(json.dumps({"cameras": io.cameras, "state": io.state, "action": io.action}))
     record = {
-        "environment": environments.QWENGR00T.provenance(),
+        "environment": {**environments.QWENGR00T.provenance(), "lock_sha256": "0" * 64},
         "backbone_path": str(backbone),
         "unnorm_key": "franka",
     }

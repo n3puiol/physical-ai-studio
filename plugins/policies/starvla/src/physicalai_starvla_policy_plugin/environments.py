@@ -40,7 +40,7 @@ TRAIN_WORKER = PACKAGE / "_worker" / "starvla_train_worker.py"
 INFER_WORKER = PACKAGE / "_worker" / "starvla_infer_worker.py"
 OPENVINO_EXPORT_WORKER = PACKAGE / "_worker" / "starvla_openvino_export.py"
 PYTHON = "3.11"
-ACCELERATOR = "cu128"
+ACCELERATOR = "cu132"
 DISTRIBUTION = "physicalai-starvla-policy-plugin"
 
 
@@ -146,11 +146,12 @@ POLICY_ENVIRONMENTS: dict[str, PolicyEnvironment] = {
     **{policy: spec for specs in WORLD_MODEL_ENVIRONMENTS.values() for policy, spec in specs.items()},
 }
 
-# Qwen3.5 backbones: the same StarVLA commit on transformers 5. QwenFast is not declared: it needs a
-# Qwen3.5 backbone with StarVLA's action tokens ("-Action"), which StarVLA does not publish.
+# Qwen3.5 backbones train and run in the same environment (its transformers 5 loads both). QwenFast is
+# not declared: it needs a Qwen3.5 backbone with StarVLA's action tokens ("-Action"), which StarVLA
+# does not publish.
 QWEN35_BACKBONE = "qwen3_5"
 QWEN35_ENVIRONMENTS: dict[str, PolicyEnvironment] = {
-    policy: PolicyEnvironment(policy, "qwen35", QWENGR00T.revision, QWENGR00T.version, backbone=QWEN35_BACKBONE)
+    policy: PolicyEnvironment(policy, QWENGR00T.name, QWENGR00T.revision, QWENGR00T.version, backbone=QWEN35_BACKBONE)
     for policy in ("QwenGR00T", "QwenPI", "QwenOFT")
 }
 QWENGR00T_QWEN35 = QWEN35_ENVIRONMENTS["QwenGR00T"]

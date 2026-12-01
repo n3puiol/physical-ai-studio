@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import inspect
 import json
 import math
 import os
@@ -20,6 +21,8 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    import torch
 
 _ACK_TIMEOUT_SECONDS = 60.0
 
@@ -139,9 +142,10 @@ REVIEWED_REMOTE_CODE = {
 }
 # Files of a FAST action tokenizer folder (physical-intelligence/fast) that QwenFast needs at run time.
 FAST_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "processor_config.json")
+# Settings of a FAST processor_config.json that UniversalActionProcessor takes.
+FAST_PROCESSOR_SETTINGS = ("scale", "vocab_size", "min_token", "action_dim", "time_horizon")
 # Backbones the plugin trains, by config model_type: the substring of the backbone path that makes
 # StarVLA load that VLM (its get_vlm_model), which packages also use as the backbone folder's name.
-# Qwen3.5 needs transformers 5, so it trains in its own worker environment.
 BACKBONES = {"qwen3_vl": "Qwen3-VL", "qwen3_5": "Qwen3.5"}
 DEFAULT_BACKBONE = "qwen3_vl"
 # The backbone type the host chose this worker environment for; the training worker refuses others.
@@ -242,10 +246,11 @@ def unsupported_backbone(config: object) -> str | None:
 
 
 def use_fast_tokenizer(folder: Path) -> None:
-    """Point QwenFast's FAST action tokenizer at ``folder``.
+    """Build QwenFast's FAST action tokenizer from ``folder`` with ``load_fast_processor``.
 
     StarVLA builds it from ``playground/Pretrained_models/fast``, relative to the working directory,
-    with no config key; the plugin replaces that default.
+    with no config key, through ``AutoProcessor``, which no longer loads it on transformers 5; the
+    plugin replaces that constructor.
 
     Raises:
         ValueError: If the folder lacks the FAST tokenizer files.
@@ -257,7 +262,33 @@ def use_fast_tokenizer(folder: Path) -> None:
     fast = importlib.import_module(
         "starVLA.model.modules.action_model.fast_ActionHeader",
     )  # nosemgrep  # Fixed module name.
-    fast.Fast_Action_Tokenizer.__init__.__defaults__ = (str(folder),)
+    tokenizer_class = fast.Fast_Action_Tokenizer
+
+    def build(self: Any, fast_tokenizer_name: str = str(folder)) -> None:  # ruff: ignore[any-type]  # StarVLA module.
+        super(tokenizer_class, self).__init__()
+        self.fast_tokenizer = load_fast_processor(Path(fast_tokenizer_name))
+
+    tokenizer_class.__init__ = build
+
+
+def load_fast_processor(folder: Path) -> Any:  # ruff: ignore[any-type]  # The reviewed UniversalActionProcessor.
+    """Build FAST's ``UniversalActionProcessor`` from ``folder``, as transformers 4.57's ``AutoProcessor`` did.
+
+    The class comes from the plugin's reviewed copy, the BPE tokenizer from the folder itself and the
+    settings from its ``processor_config.json``. transformers 5 instead looks for the tokenizer in a
+    ``bpe_tokenizer`` subfolder, which FAST's folder does not have: 5.10 fails, and later releases
+    fall back to the folder with a deprecation warning.
+
+    Returns:
+        The FAST action processor.
+    """
+    from transformers import AutoTokenizer
+
+    processor_class = load_reviewed_class("processing_action_tokenizer.UniversalActionProcessor", folder)
+    config = json.loads((folder / "processor_config.json").read_text(encoding="utf-8"))
+    tokenizer = AutoTokenizer.from_pretrained(str(folder))  # nosec B615  # A local folder.
+    settings = {key: config[key] for key in FAST_PROCESSOR_SETTINGS if key in config}
+    return processor_class(tokenizer, **settings)
 
 
 def load_reviewed_class(
@@ -320,3 +351,55 @@ def restrict_remote_code() -> None:
             and namespace.get("get_class_from_dynamic_module") is original
         ):
             namespace["get_class_from_dynamic_module"] = load_reviewed_class
+
+
+def restore_qwen3_vl_hidden_states() -> None:
+    """Give Qwen3-VL the hidden states StarVLA's Qwen3-VL frameworks were built and trained on.
+
+    StarVLA conditions its action heads on ``hidden_states`` (QwenGR00T and QwenOFT on the last
+    entry, QwenPI on the last layers). Its Qwen3-VL code, recipes and published checkpoints use
+    transformers 4.57, where the last entry is the last decoder layer's output before the final
+    RMSNorm, and the DeepStack visual features are added in place, so the recorded states of the
+    first layers include them. transformers 5 puts the normalized output in the last entry and adds
+    the features to a copy. Restores 4.57's behaviour on the Qwen3-VL text model; without it,
+    StarVLA's published QwenOFT LIBERO checkpoint succeeds in 24 of 100 LIBERO-goal episodes instead
+    of 98. Qwen3.5 keeps transformers 5's behaviour, which StarVLA's Qwen3.5 code was written for.
+
+    Raises:
+        RuntimeError: If the text model's forward is no longer the decorated method this expects.
+    """
+    from transformers.models.qwen3_vl import modeling_qwen3_vl
+    from transformers.utils.generic import merge_with_config_defaults
+    from transformers.utils.output_capturing import capture_outputs
+
+    text_model = modeling_qwen3_vl.Qwen3VLTextModel
+    if getattr(text_model, "_starvla_hidden_states", False):
+        return
+    forward = inspect.unwrap(text_model.forward)
+    if forward is text_model.forward or forward.__name__ != "forward":
+        msg = "Qwen3VLTextModel.forward no longer records hidden states as expected; review this transformers version."
+        raise RuntimeError(msg)
+    patches = {
+        "forward": merge_with_config_defaults(capture_outputs(forward, tie_last_hidden_states=False)),
+        "_deepstack_process": _deepstack_in_place,
+        "_starvla_hidden_states": True,
+    }
+    for name, value in patches.items():
+        setattr(text_model, name, value)
+
+
+def _deepstack_in_place(
+    _self: object,
+    hidden_states: torch.Tensor,
+    visual_pos_masks: torch.Tensor,
+    visual_embeds: torch.Tensor,
+) -> torch.Tensor:
+    """Add DeepStack visual features in place, as transformers 4.57's Qwen3-VL does.
+
+    Returns:
+        The layer's hidden states, with the features added at the visual positions.
+    """
+    visual_pos_masks = visual_pos_masks.to(hidden_states.device)
+    visual_embeds = visual_embeds.to(hidden_states.device, hidden_states.dtype)
+    hidden_states[visual_pos_masks, :] = hidden_states[visual_pos_masks, :].clone() + visual_embeds
+    return hidden_states

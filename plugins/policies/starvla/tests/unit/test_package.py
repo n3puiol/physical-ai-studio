@@ -206,7 +206,7 @@ def test_a_qwenfast_package_carries_its_fast_tokenizer_data(
         load_descriptor(artifact)
 
 
-def test_a_qwen35_package_runs_in_the_qwen35_environment(
+def test_a_qwen35_package_runs_in_its_frameworks_environment(
     tmp_path: Path,
     checkpoint: Path,
     backbone: Path,
@@ -219,9 +219,10 @@ def test_a_qwen35_package_runs_in_the_qwen35_environment(
 
     assert descriptor["backbone"] == "Qwen3.5"
     assert package_environment(descriptor) is environments.QWENGR00T_QWEN35
-    # A package claiming the Qwen3-VL environment for a Qwen3.5 backbone is refused.
+    # A package recorded with other pins is refused.
     data = json.loads((artifact / "package.json").read_text())
-    (artifact / "package.json").write_text(json.dumps({**data, "environment": environments.QWENGR00T.provenance()}))
+    stale = {**environments.QWENGR00T.provenance(), "lock_sha256": "0" * 64}
+    (artifact / "package.json").write_text(json.dumps({**data, "environment": stale}))
     with pytest.raises(ValueError, match="pins differ"):
         load_descriptor(artifact)
 
