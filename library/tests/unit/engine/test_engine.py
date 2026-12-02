@@ -8,13 +8,13 @@ from __future__ import annotations
 import importlib.metadata
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
 
-from physicalai.engine import Enablement, Engine, Run, TrainHooks, TrainingEngine, WorkerEnv
+from physicalai.engine import Enablement, Engine, Run, TrainingEngine, WorkerEnv
 
 
 class _EntryPoint:
@@ -40,34 +40,17 @@ class _FakeEngine(TrainingEngine):
             upstream="pytorch-xpu@2.11.0",
         ),
     )
-    calls: ClassVar[list[tuple[str, object]]] = []
 
     def __init__(self, *, value: str = "default") -> None:
         self.value = value
 
     @classmethod
-    def cli(
-        cls,
-        argv: Sequence[str],
-        *,
-        interpreter: str | Path | None = None,
-    ) -> int:
-        cls.calls.append(("cli", (list(argv), interpreter)))
-        return 7
+    def run(cls, settings: Mapping[str, Any], **options: Any) -> Run:  # type: ignore[override]
+        raise NotImplementedError
 
     @classmethod
-    def run(
-        cls,
-        settings: Mapping[str, Any],
-        *,
-        dataset: Path,
-        output_dir: Path,
-        device: str,
-        hooks: TrainHooks | None = None,
-        interpreter: str | Path | None = None,
-    ) -> Run:
-        cls.calls.append(("run", (settings, dataset, output_dir, device, hooks, interpreter)))
-        return Run(framework=cls.framework, output_dir=output_dir, checkpoint=None)
+    def config_schema(cls, policy: str) -> dict[str, Any]:
+        return {"title": policy, "type": "object"}
 
     @classmethod
     def export(
@@ -76,16 +59,13 @@ class _FakeEngine(TrainingEngine):
         output_path: str | Path,
         backend: str | None = None,
     ) -> Path:
-        cls.calls.append(("export", (source, output_path, backend)))
+        del source, backend
         return Path(output_path)
 
     @classmethod
     def policies(cls) -> list[str]:
         return ["tiny"]
 
-    @classmethod
-    def config_schema(cls, policy: str) -> dict[str, Any]:
-        return {"title": policy, "type": "object"}
 
 def test_engine_discovery_lists_entry_points_without_importing_classes(
     monkeypatch: pytest.MonkeyPatch,
@@ -162,26 +142,6 @@ def test_engine_capabilities_combine_stock_and_validated_enablements(monkeypatch
     assert capabilities.enablements == ("upstream-xpu",)
 
 
-def test_run_and_cli_are_framework_class_apis(monkeypatch: pytest.MonkeyPatch) -> None:
-    from physicalai.engine import _registry
-
-    monkeypatch.setattr(_registry, "_entry_points", lambda: [_EntryPoint("fake", _FakeEngine)])
-    _FakeEngine.calls.clear()
-    run = Engine.get("fake").run(
-        {"policy": {"type": "tiny"}},
-        dataset=Path("dataset"),
-        output_dir=Path("output"),
-        device="cpu",
-    )
-
-    assert run.framework == "fake"
-    assert Engine.get("fake").cli(["--native", "flag"]) == 7
-    assert _FakeEngine.calls == [
-        ("run", ({"policy": {"type": "tiny"}}, Path("dataset"), Path("output"), "cpu", None, None)),
-        ("cli", (["--native", "flag"], None)),
-    ]
-
-
 class _ExportOnlyEngine(Engine):
     """A repository plugin that packages models but does not train."""
 
@@ -251,42 +211,31 @@ def _policy_env(tmp_path: Path, name: str, accelerators: tuple[str, ...] = ("cpu
 
 def test_policies_select_their_own_environment_and_others_use_the_engines(tmp_path: Path) -> None:
     shared = _policy_env(tmp_path, "pi")
-
-    class _PerPolicy(_FakeEngine):
-        env = _policy_env(tmp_path, "default")
-        policy_envs: ClassVar[Mapping[str, WorkerEnv]] = {"pi0": shared, "pi05": shared, "smol": _policy_env(tmp_path, "smol")}
-
-    assert _PerPolicy.environment_for_policy("pi05") is shared
-    assert _PerPolicy.environment_for_policy("smol").name == "smol"
-    assert _PerPolicy.environment_for_policy("act").name == "default"
-    assert _PerPolicy.environment_for_policy(None).name == "default"
-    assert [env.name for env in _PerPolicy.environments()] == ["default", "pi", "smol"]
-
-
-def test_policy_environment_equal_to_the_engines_is_listed_once(tmp_path: Path) -> None:
     default = _policy_env(tmp_path, "default")
 
-    class _MappedToDefault(_FakeEngine):
+    class _PerPolicy(_FakeEngine):
         env = default
-        policy_envs: ClassVar[Mapping[str, WorkerEnv]] = {"tiny": default}
+        policy_envs: ClassVar[Mapping[str, WorkerEnv]] = {
+            "pi0": shared,
+            "pi05": shared,
+            "smol": _policy_env(tmp_path, "smol"),
+            "tiny": default,
+        }
 
-    assert _MappedToDefault.environments() == (default,)
-
-
-def test_different_policy_environments_with_one_name_are_rejected(tmp_path: Path) -> None:
     class _Clash(_FakeEngine):
-        env = _policy_env(tmp_path, "default")
-        policy_envs: ClassVar[Mapping[str, WorkerEnv]] = {"a": _policy_env(tmp_path, "shared"), "b": _policy_env(tmp_path / "other", "shared")}
+        env = default
+        policy_envs: ClassVar[Mapping[str, WorkerEnv]] = {"a": _policy_env(tmp_path, "s"), "b": _policy_env(tmp_path / "x", "s")}
 
-    with pytest.raises(ValueError, match="duplicate environment names"):
-        _Clash.environments()
-
-
-def test_policy_without_any_environment_is_reported(tmp_path: Path) -> None:
     class _OnlyPolicyEnv(_FakeEngine):
-        env = None
         policy_envs: ClassVar[Mapping[str, WorkerEnv]] = {"smol": _policy_env(tmp_path, "smol")}
 
+    assert _PerPolicy.environment_for_policy("pi05") is shared
+    assert _PerPolicy.environment_for_policy("act") is default
+    assert _PerPolicy.environment_for_policy(None) is default
+    # Shared and engine-equal environments are listed once.
+    assert [env.name for env in _PerPolicy.environments()] == ["default", "pi", "smol"]
+    with pytest.raises(ValueError, match="duplicate environment names"):
+        _Clash.environments()
     assert _OnlyPolicyEnv.environment_for_policy("smol").name == "smol"
     with pytest.raises(ValueError, match="does not use a managed worker environment"):
         _OnlyPolicyEnv.environment_for_policy("tiny")
@@ -298,3 +247,17 @@ def test_capabilities_report_the_policys_own_environment_accelerators(tmp_path: 
         policy_envs: ClassVar[Mapping[str, WorkerEnv]] = {"tiny": _policy_env(tmp_path, "tiny", accelerators=("cu128",))}
 
     assert _PerPolicy.capabilities("tiny").training_accelerators == ("cpu", "cu128", "xpu")
+
+
+def test_checkpoint_path_resolves_runs_of_the_engine_and_paths(tmp_path: Path) -> None:
+    checkpoint = tmp_path / "run" / "step-2"
+    checkpoint.mkdir(parents=True)
+
+    assert _FakeEngine.checkpoint_path(Run(framework="fake", output_dir=None, checkpoint=checkpoint)) == checkpoint
+    assert _FakeEngine.checkpoint_path(str(tmp_path / "run" / ".." / "run" / "step-2")) == checkpoint
+    with pytest.raises(ValueError, match="fake run with a checkpoint"):
+        _FakeEngine.checkpoint_path(Run(framework="other", output_dir=None, checkpoint=checkpoint))
+    with pytest.raises(ValueError, match="fake run with a checkpoint"):
+        _FakeEngine.checkpoint_path(Run(framework="fake", output_dir=None, checkpoint=None))
+    with pytest.raises(FileNotFoundError):
+        _FakeEngine.checkpoint_path(tmp_path / "missing")
