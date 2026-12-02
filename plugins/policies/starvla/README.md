@@ -1228,18 +1228,21 @@ current versions, these were rerun on the A100 machine (NVIDIA driver 580.178.04
   validation; on the 10 frames they are within 5.2e-4 (QwenOFT) and 3.9e-3 (QwenPI) of PyTorch.
 - **Training** on four A100s, 20 LIBERO-goal steps each through the engine, every row's package
   matching StarVLA exactly through Runtime and repeating after a reset, as in
-  [Multi-GPU training](#multi-gpu-training) (Cosmos-Predict2, whose backbone is gated, was not rerun):
+  [Multi-GPU training](#multi-gpu-training) (Cosmos-Predict2 on three, as a fourth GPU was in use):
 
-  | Run                                     | Time  | GPU memory, each |
-  | --------------------------------------- | ----- | ---------------- |
-  | QwenGR00T on Qwen3.5-0.8B               | 34 s  | 5.4–5.9 GB       |
-  | QwenPI on Qwen3-VL-2B                   | 48 s  | 12.7 GB          |
-  | QwenOFT on Qwen3-VL-4B                  | 39 s  | 11.2–11.9 GB     |
-  | QwenOFT on Qwen3.5-0.8B                 | 27 s  | 3.4 GB           |
-  | QwenFast on Qwen3-VL-4B-Instruct-Action | 38 s  | 10.9–11.6 GB     |
-  | WanGR00T on Wan2.2-TI2V-5B              | 73 s  | 25.5–27.4 GB     |
-  | WanOFT on Wan2.2-TI2V-5B                | 72 s  | 26.1–28.0 GB     |
-  | WanPI on Wan2.2-TI2V-5B                 | 118 s | 39.9–41.9 GB     |
+  | Run                                      | Time  | GPU memory, each |
+  | ---------------------------------------- | ----- | ---------------- |
+  | QwenGR00T on Qwen3.5-0.8B                | 34 s  | 5.4–5.9 GB       |
+  | QwenPI on Qwen3-VL-2B                    | 48 s  | 12.7 GB          |
+  | QwenOFT on Qwen3-VL-4B                   | 39 s  | 11.2–11.9 GB     |
+  | QwenOFT on Qwen3.5-0.8B                  | 27 s  | 3.4 GB           |
+  | QwenFast on Qwen3-VL-4B-Instruct-Action  | 38 s  | 10.9–11.6 GB     |
+  | WanGR00T on Wan2.2-TI2V-5B               | 73 s  | 25.5–27.4 GB     |
+  | WanOFT on Wan2.2-TI2V-5B                 | 72 s  | 26.1–28.0 GB     |
+  | WanPI on Wan2.2-TI2V-5B                  | 118 s | 39.9–41.9 GB     |
+  | CosmoPredict2GR00T on Cosmos-Predict2-2B | 44 s  | 17.5 GB          |
+  | CosmoPredict2OFT on Cosmos-Predict2-2B   | 42 s  | 15.5 GB          |
+  | CosmoPredict2PI on Cosmos-Predict2-2B    | 63 s  | 21.4 GB          |
 
   Cancelling a four-GPU WanGR00T run after step 5 stopped every rank after step 6, 4.5 seconds after
   the request, with no rank left and the GPUs free.
@@ -1247,6 +1250,12 @@ current versions, these were rerun on the A100 machine (NVIDIA driver 580.178.04
 - **Co-training** on one A100 with the [question-answering set](#co-training-with-vlm-data): QwenPI
   (38 s, 12.5 GB), QwenOFT (20 s, 6.6 GB) and QwenFast (27 s, 11.5 GB) each reported the action and
   VLM losses for 20 steps and matched StarVLA exactly through Runtime.
+- **RLinf**: the [round trip](#rl-post-training-with-rlinf) passed for QwenGR00T, QwenPI and QwenOFT on
+  Qwen3-VL-2B on two A100s, RLinf's GRPO taking 127, 164 and 102 seconds. The imported weights
+  equalled RLinf's and differed from the starting runs only by the bf16 rounding of their 248, 416
+  and 16 fp32 tensors, and each exported package matched StarVLA exactly through Runtime. RLinf runs
+  in its own environment; at the README's commit its installer now brings PyTorch 2.11, and its
+  prebuilt flash-attn wheel failed to download, which it skipped.
 - **FAST**: the plugin's tokenizer loader and transformers 4.57's `AutoProcessor` encoded 600 action
   chunks to the same 18,137 tokens and decoded them, and 200 random token sequences, identically.
 - **Video**: see the `pyav` note in [Install and prepare](#install-and-prepare).
