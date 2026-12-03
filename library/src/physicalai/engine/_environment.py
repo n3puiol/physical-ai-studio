@@ -1,266 +1,53 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Adapt Engine worker metadata to Runtime-managed isolated environments."""
+"""Engine cache queries, pruning, and PEP 440 version helpers built on ``physicalai.isolate``."""
 
 from __future__ import annotations
 
-import logging
-import os
 import re
-import shutil
-import subprocess  # ruff: ignore[suspicious-subprocess-import]  # GPU probes use argv lists with shell disabled.  # nosec B404
-from dataclasses import dataclass, field, replace
 from importlib import metadata
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
+from physicalai.isolate import Environment, PreparedEnvironment, resolve_accelerator
 
 from physicalai import isolate
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
-
-    from ._types import WorkerEnv
-
-logger = logging.getLogger(__name__)
-
-# Engine metadata recorded as physicalai.isolate labels; an environment with all of them is Engine's.
-_LABEL_PREFIX = "engine."
-_LABELS = ("framework", "name", "accelerator", "key", "distribution")
-_COMPONENT_RE = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
-# One CUDA profile; each environment maps it to its own extra (for example ``cu128`` or ``cu132``).
-_ACCELERATOR_ALIASES = {"cpu": "cpu", "cuda": "cuda", "cu128": "cuda", "cu132": "cuda", "xpu": "xpu"}
-_PCI_DISPLAY_CLASS = 0x03
-_PCI_VENDOR_INTEL = "0x8086"
-_PCI_VENDOR_NVIDIA = "0x10de"
+    from pathlib import Path
 
 
-@dataclass(frozen=True)
-class PreparedEnvironment:
-    """A worker environment prepared by ``physicalai.isolate``, with Engine metadata.
-
-    Attributes:
-        framework: Engine identifier.
-        name: Environment name within the framework.
-        accelerator: Accelerator profile that was synchronized.
-        key: Engine content key for the declaration.
-        distribution: Plugin distribution that declared the environment.
-        isolate: The isolate environment, used to launch workers.
-        size_bytes: On-disk size when measured.
-    """
-
-    framework: str
-    name: str
-    accelerator: str
-    key: str
-    distribution: str
-    isolate: isolate.PreparedEnvironment = field(repr=False, compare=False)
-    size_bytes: int = 0
-
-    @property
-    def path(self) -> Path:
-        """Environment root containing ``project`` and ``venv``."""
-        return self.isolate.path
-
-    @property
-    def python(self) -> Path:
-        """The environment's Python executable."""
-        return self.isolate.python
-
-    @property
-    def project(self) -> Path:
-        """The materialized uv project the environment was built from."""
-        return self.isolate.project
-
-
-def resolve_accelerator(accelerator: str, *, allowed: tuple[str, ...] | None = None) -> str:
-    """Resolve ``auto`` or a device name to one supported worker uv extra.
-
-    Automatic selection checks both the host torch runtime and physical GPU
-    hardware, so a CPU-only host build does not hide an available GPU.
-
-    Returns:
-        Canonical accelerator profile: ``cpu``, ``cuda``, or ``xpu``. ``WorkerEnv.extras_for``
-        maps it to the environment's uv extras.
-
-    Raises:
-        ValueError: If the requested extra is unknown, unsupported, or conflicts with detected GPU hardware.
-    """
-    normalized_allowed = None if allowed is None else {_canonical_accelerator(value) for value in allowed}
-    if accelerator.strip().lower() == "auto":
-        return _automatic_accelerator(normalized_allowed)
-
-    selected = _canonical_accelerator(accelerator)
-    if normalized_allowed is not None and selected not in normalized_allowed:
-        msg = f"Accelerator {accelerator!r} is not supported by this engine environment."
-        raise ValueError(msg)
-    return selected
-
-
-def _automatic_accelerator(allowed: set[str] | None) -> str:
-    """Pick the best profile for the host among the environment's profiles.
-
-    Returns:
-        Canonical profile name.
-
-    Raises:
-        ValueError: If detected GPU hardware has no matching profile.
-    """
-    if allowed is not None and len(allowed) == 1:
-        # A single-profile environment (for example, a CUDA-only upstream lock) has nothing to choose.
-        return next(iter(allowed))
-    runtime = _torch_accelerators()
-    hardware = _hardware_accelerators()
-    order = (("xpu", "xpu"), ("cuda", "cuda"))
-    candidates = [extra for device, extra in order if runtime.get(device, False)]
-    if not candidates:
-        candidates = [extra for device, extra in order if device in hardware]
-    if allowed is None:
-        return candidates[0] if candidates else "cpu"
-    for candidate in candidates:
-        if candidate in allowed:
-            return candidate
-    if candidates:
-        detected = ", ".join("XPU" if candidate == "xpu" else "CUDA" for candidate in candidates)
-        supported = ", ".join(sorted(allowed))
-        msg = f"Detected {detected} hardware, but this engine environment supports only {supported}."
-        raise ValueError(msg)
-    for fallback in ("cpu", "xpu", "cuda"):
-        if fallback in allowed:
-            return fallback
-    msg = "The worker environment does not declare a supported accelerator extra."
-    raise ValueError(msg)
-
-
-def _canonical_accelerator(accelerator: str) -> str:
-    try:
-        return _ACCELERATOR_ALIASES[accelerator.lower()]
-    except KeyError:
-        supported = ", ".join((*_ACCELERATOR_ALIASES, "auto"))
-        msg = f"Unsupported accelerator {accelerator!r}; choose one of {supported}."
-        raise ValueError(msg) from None
-
-
-def _torch_accelerators() -> dict[str, bool]:
-    try:
-        import torch  # ruff: ignore[import-outside-top-level]  # Torch is optional when listing engines.
-    except (ImportError, OSError, RuntimeError):
-        return {"xpu": False, "cuda": False}
-
-    def available(name: str) -> bool:
-        try:
-            backend = getattr(torch, name, None)
-            is_available = getattr(backend, "is_available", None)
-            return bool(backend is not None and callable(is_available) and is_available())
-        except (AttributeError, OSError, RuntimeError, TypeError):
-            return False
-
-    return {"xpu": available("xpu"), "cuda": available("cuda")}
-
-
-def _hardware_accelerators(devices: Path = Path("/sys/bus/pci/devices")) -> set[str]:
-    detected = _pci_gpu_hardware(devices)
-    if _command_reports_gpu("xpu-smi", ("discovery",), r"\bGPU\s*#?\s*\d+\b"):
-        detected.add("xpu")
-    if _command_reports_gpu("nvidia-smi", ("-L",), r"\bGPU\s+\d+\s*:"):
-        detected.add("cuda")
-    return detected
-
-
-def _pci_gpu_hardware(devices: Path) -> set[str]:
-    detected: set[str] = set()
-    if not devices.is_dir():
-        return detected
-    try:
-        entries = tuple(devices.iterdir())
-    except OSError:
-        return detected
-    for device in entries:
-        try:
-            vendor = (device / "vendor").read_text(encoding="ascii").strip().lower()
-            class_code = int((device / "class").read_text(encoding="ascii").strip(), 16)
-        except (OSError, ValueError):
-            continue
-        if class_code >> 16 != _PCI_DISPLAY_CLASS:
-            continue
-        if vendor == _PCI_VENDOR_INTEL:
-            detected.add("xpu")
-        elif vendor == _PCI_VENDOR_NVIDIA:
-            detected.add("cuda")
-    return detected
-
-
-def _command_reports_gpu(command: str, arguments: tuple[str, ...], pattern: str) -> bool:
-    executable = shutil.which(command)
-    if executable is None:
-        return False
-    try:
-        result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  # nosec B603
-            [executable, *arguments],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=5,
-            shell=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0 and re.search(pattern, result.stdout + result.stderr, re.IGNORECASE) is not None
-
-
-def to_isolate_environment(env: WorkerEnv, accelerator: str = "auto") -> isolate.Environment:
-    """Map an Engine worker declaration to Runtime's source and sync profile.
-
-    Returns:
-        The Runtime environment with the selected Python version and uv extras.
-    """
-    selected = resolve_accelerator(accelerator, allowed=env.accelerators)
-    profile = isolate.SyncProfile(python=env.python, extras=env.extras_for(selected))
-    return isolate.Environment(source=env.source, profile=profile)
-
-
-def locked_version(env: WorkerEnv, project: Path | None = None) -> Version:
-    """Read the exact worker package version from ``uv.lock``.
-
-    Args:
-        env: Worker environment.
-        project: Materialized project directory. Required for sources whose lock exists only
-            after materialization, such as Git projects.
+def locked_version(env: Environment, project: Path | None = None) -> Version:
+    """Read the exact primary package version from ``uv.lock``.
 
     Returns:
         The exact locked package version.
-
-    Raises:
-        ValueError: If the source has no lock before preparation, or the lock is invalid or does not
-            pin exactly one matching package.
     """
-    if project is None:
-        source = env.source
-        if not isinstance(source, isolate.BundledProject):
-            msg = f"The {env.framework!r} {env.name!r} environment's lock is available only after preparation."
-            raise ValueError(msg)
-        # A bundled project ships its lock, so it can be read before preparation.
-        return Version(isolate.locked_version(source.path, env.package))
-    return Version(isolate.locked_version(project, env.package))
+    return Version(env.locked_version(project))
 
 
-def supported_versions(env: WorkerEnv) -> SpecifierSet | None:
-    """Read the package range declared by the plugin, if it declares one.
+def supported_versions(env: Environment) -> SpecifierSet | None:
+    """Read the package version range declared for *env*, if any.
 
-    Plugins that depend on a PyPI framework declare their range. Plugins for
-    frameworks pinned by Git commit declare none; their environments are
-    identified by content key and exact lock instead.
+    Prefers an explicit :attr:`~physicalai.isolate.Environment.version_spec` so
+    torch-free plugins without host framework dependencies can still declare
+    supported user-interpreter ranges. Falls back to the plugin distribution's
+    unmarked requirement on :attr:`~physicalai.isolate.Environment.package`.
 
     Returns:
-        The declared specifier, or ``None`` when the plugin declares no requirement.
+        The declared specifier, or ``None`` when neither source declares one.
 
     Raises:
         LookupError: If the plugin declares more than one unmarked requirement on the package.
     """
+    if env.version_spec is not None:
+        return SpecifierSet(env.version_spec)
+    if env.package is None or env.distribution is None:
+        return None
     package_name = _normalize_distribution_name(env.package)
     requirements = []
     for raw_requirement in metadata.requires(env.distribution) or []:
@@ -282,57 +69,34 @@ def supported_versions(env: WorkerEnv) -> SpecifierSet | None:
     return SpecifierSet(str(requirements[0]))
 
 
-def prepare(env: WorkerEnv, accelerator: str = "auto", *, offline: bool = False) -> Path:
-    """Create or synchronize the worker environment and return its interpreter.
-
-    Returns:
-        Path to the prepared worker Python executable.
-    """
-    return prepare_environment(env, accelerator, offline=offline).python
-
-
-def prepare_environment(env: WorkerEnv, accelerator: str = "auto", *, offline: bool = False) -> PreparedEnvironment:
-    """Create or reuse the immutable worker environment for *env*.
-
-    ``physicalai.isolate`` materializes, caches, and synchronizes the environment, in its
-    cache (``PHYSICALAI_ISOLATE_CACHE``). Engine records its metadata there as labels, so
-    :func:`list_prepared` and :func:`prune` find the environments Engine prepared.
+def prepare(env: Environment, accelerator: str = "auto", *, offline: bool = False) -> PreparedEnvironment:
+    """Prepare or reuse the cached ``physicalai.isolate`` environment for *env*.
 
     Returns:
         The prepared environment.
     """
-    selected = resolve_accelerator(accelerator, allowed=env.accelerators)
-    for value, label in ((env.framework, "framework"), (env.name, "name"), (env.distribution, "distribution")):
-        _validate_component(value, label)
-    metadata = (env.framework, env.name, selected, env.key(), env.distribution)
-    prepared = isolate.prepare(
-        to_isolate_environment(env, selected),
-        # isolate prefers the uv package's executable: Studio depends on a patched uv.
-        provider=isolate.UvProvider(),
-        offline=offline,
-        labels={_LABEL_PREFIX + label: value for label, value in zip(_LABELS, metadata, strict=True)},
-    )
-    return PreparedEnvironment(*metadata, isolate=prepared)
+    return env.prepare(accelerator, offline=offline)
 
 
 def list_prepared() -> list[PreparedEnvironment]:
-    """List Engine-prepared environments in the isolate cache and their on-disk size.
+    """List engine-owned environments in the isolate cache.
 
-    Environments other applications prepared in the shared cache are not listed.
+    Environments prepared without an ``env.owner`` label are left untouched and not listed.
 
     Returns:
-        Environments sorted by framework, name, accelerator, and path.
+        Prepared environments sorted by owner, name, accelerator, and path.
     """
-    prepared = [
-        replace(environment, size_bytes=_directory_size(environment.path)) for environment in _engine_environments()
-    ]
-    return sorted(prepared, key=lambda item: (item.framework, item.name, item.accelerator, str(item.path)))
+    owned = [environment for environment in isolate.list_prepared() if environment.owner is not None]
+    return sorted(
+        owned,
+        key=lambda item: (item.owner or "", item.name or "default", item.accelerator or "default", str(item.path)),
+    )
 
 
-def prune_prepared(current: Iterable[WorkerEnv]) -> list[Path]:
-    """Remove Engine-prepared environments that no current engine or enablement declares.
+def prune_prepared(current: Iterable[Environment]) -> list[Path]:
+    """Remove cached engine-owned environments no current engine or enablement declares.
 
-    Environments other applications prepared in the shared cache are left untouched.
+    Environments prepared without an ``env.owner`` label are left untouched.
 
     Args:
         current: Every environment declared by installed engines and their enablements.
@@ -340,11 +104,18 @@ def prune_prepared(current: Iterable[WorkerEnv]) -> list[Path]:
     Returns:
         Paths of removed worker environments.
     """
-    current_keys = {(env.framework, env.name): env.key() for env in current}
+    valid_keys: dict[tuple[str, str], set[str]] = {}
+    for env in current:
+        name = env.name or "default"
+        identity = (env.owner or name, name)
+        keys = {env.key(accel) for accel in env.accelerators} if env.accelerators else {env.key()}
+        valid_keys.setdefault(identity, set()).update(keys)
+
     removed = []
-    for environment in _engine_environments():
-        if current_keys.get((environment.framework, environment.name)) != environment.key:
-            isolate.remove_prepared(environment.isolate)
+    for environment in list_prepared():
+        allowed = valid_keys.get((environment.owner or "", environment.name or "default"), set())
+        if environment.key not in allowed:
+            isolate.remove_prepared(environment)
             removed.append(environment.path)
     return sorted(removed)
 
@@ -355,78 +126,15 @@ def prune() -> list[Path]:
     Returns:
         Paths of removed worker environments.
     """
-    from . import Engine  # ruff: ignore[import-outside-top-level]  # Discovery imports this module during package initialization.
+    from . import Engine  # ruff: ignore[import-outside-top-level]  # Avoid import cycle during package init.
 
-    current: list[WorkerEnv] = []
-    for name in {environment.framework for environment in _engine_environments()}:
+    current: list[Environment] = []
+    for owner in {environment.owner for environment in list_prepared() if environment.owner is not None}:
         try:
-            current.extend(Engine.get(name).environments())
+            current.extend(Engine.get(owner).environments())
         except ValueError:
             continue
     return prune_prepared(current)
-
-
-def _engine_environments() -> list[PreparedEnvironment]:
-    # Without sizes: measuring walks every file of every environment, and pruning needs only the labels.
-    listed = (_engine_environment(environment) for environment in isolate.list_prepared())
-    return [environment for environment in listed if environment is not None]
-
-
-def _engine_environment(environment: isolate.PreparedEnvironment) -> PreparedEnvironment | None:
-    # An environment without Engine's labels was prepared by another application.
-    try:
-        framework, name, accelerator, key, distribution = (
-            environment.labels[_LABEL_PREFIX + label] for label in _LABELS
-        )
-    except KeyError:
-        return None
-    return PreparedEnvironment(framework, name, accelerator, key, distribution, isolate=environment)
-
-
-def interpreter_for(
-    env: WorkerEnv,
-    *,
-    accelerator: str = "auto",
-    interpreter: str | Path | None = None,
-) -> Path:
-    """Choose a supplied interpreter or provision the locked environment.
-
-    Returns:
-        The Python executable to run.
-    """
-    if interpreter is not None:
-        return Path(interpreter).expanduser()
-    return prepare(env, accelerator)
-
-
-def scripts_dir(interpreter: str | Path) -> Path:
-    """Return the scripts directory adjacent to a Python interpreter.
-
-    Returns:
-        Directory containing scripts installed beside the interpreter.
-    """
-    return Path(interpreter).expanduser().parent
-
-
-def _directory_size(root: Path) -> int:
-    size = 0
-    for path in root.rglob("*"):
-        if path.is_symlink() or not path.is_file():
-            continue
-        size += path.stat().st_size
-    return size
-
-
-def _validate_component(value: str, label: str) -> None:
-    if _COMPONENT_RE.fullmatch(value) is None:
-        msg = f"Invalid worker environment {label}: {value!r}."
-        raise ValueError(msg)
-
-
-def _python_path(venv: Path) -> Path:
-    if os.name == "nt":
-        return venv / "Scripts" / "python.exe"
-    return venv / "bin" / "python"
 
 
 def _normalize_distribution_name(name: str) -> str:
@@ -435,15 +143,11 @@ def _normalize_distribution_name(name: str) -> str:
 
 __all__ = [
     "PreparedEnvironment",
-    "interpreter_for",
     "list_prepared",
     "locked_version",
     "prepare",
-    "prepare_environment",
     "prune",
     "prune_prepared",
     "resolve_accelerator",
-    "scripts_dir",
     "supported_versions",
-    "to_isolate_environment",
 ]
