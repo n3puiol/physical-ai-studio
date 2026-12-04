@@ -23,22 +23,26 @@ from physicalai.engine import (
     SyncProfile,
     TrainHooks,
     TrainingEngine,
+    dataclass_json_schema,
+    flatten_dotted_settings,
+    format_native_value,
     locked_version,
-    resolve_accelerator,
+    parse_cli_flags,
+    resolve_worker_device,
     run_cli,
     run_worker,
     supported_versions,
 )
+from physicalai.engine import (
+    settings_to_flags as _engine_settings_to_flags,
+)
 
-from ._schema import dataclass_json_schema
 from .policy_support import SUPPORTED_POLICY_TYPES, require_supported_policy
 
 if TYPE_CHECKING:
     from lerobot.configs.train import TrainPipelineConfig
 
 _POLICY_NAME_RE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
-_SETTING_NAME_RE = re.compile(r"[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*")
-_MAX_SETTING_DEPTH = 10
 _PLUGIN_DISTRIBUTION = "physicalai-lerobot-policy-plugin"
 _PLUGIN_ROOT = resources.files(__package__)
 _HUB_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -134,7 +138,11 @@ class LeRobotEngine(TrainingEngine):
         env = self.environment_for_policy(policy_type)
         expected_version = _host_lerobot_version(env)
         configured_device = getattr(policy, "device", None)
-        device, worker_accelerator = _resolve_worker_device(configured_device, allowed=env.accelerators)
+        device, worker_accelerator = resolve_worker_device(
+            configured_device,
+            allowed=env.accelerators,
+            label="LeRobot",
+        )
         with tempfile.TemporaryDirectory(prefix="physicalai-lerobot-config-") as temporary:
             config_dir = Path(temporary)
             save_pretrained(config_dir)
@@ -179,7 +187,7 @@ class LeRobotEngine(TrainingEngine):
             return super().cli(argv, interpreter=interpreter)
         if any(argument.startswith("--reward_model.") for argument in argv):
             raise ValueError(_REWARD_MODEL_UNSUPPORTED)
-        options = _cli_options(argv)
+        options = parse_cli_flags(argv, _CLI_OPTIONS)
         policy_type = _resolve_policy_type(
             policy_path=options.get("--policy.path"),
             policy_type=options.get("--policy.type"),
@@ -188,7 +196,11 @@ class LeRobotEngine(TrainingEngine):
         if policy_type is not None or not _asks_for_help(argv):
             require_supported_policy(policy_type)
         env = cls.environment_for_policy(policy_type)
-        _, accelerator = _resolve_worker_device(_device_from_cli(options), allowed=env.accelerators)
+        _, accelerator = resolve_worker_device(
+            _device_from_cli(options),
+            allowed=env.accelerators,
+            label="LeRobot",
+        )
         # The host only reads the command line to choose an environment. The worker script checks
         # what LeRobot resolves (a config file's `policy.path`, repeated flags, a Hub revision)
         # before training.
@@ -220,8 +232,7 @@ class LeRobotEngine(TrainingEngine):
             raise RuntimeError(msg)
         # Flatten first so nested ({"policy": {"type": ...}}) and dotted ({"policy.type": ...})
         # settings select the same environment and device.
-        flattened: dict[str, object] = {}
-        _flatten_settings(settings, "", flattened)
+        flattened = flatten_dotted_settings(settings, label="LeRobot")
         if any(
             value is not None and (name == "reward_model" or name.startswith("reward_model."))
             for name, value in flattened.items()
@@ -237,7 +248,11 @@ class LeRobotEngine(TrainingEngine):
         requested_device = (
             settings_device if device.strip().lower() == "auto" and settings_device is not None else device
         )
-        resolved_device, accelerator = _resolve_worker_device(requested_device, allowed=env.accelerators)
+        resolved_device, accelerator = resolve_worker_device(
+            requested_device,
+            allowed=env.accelerators,
+            label="LeRobot",
+        )
         flattened.update(
             {
                 "dataset.repo_id": "local",
@@ -246,7 +261,7 @@ class LeRobotEngine(TrainingEngine):
                 "policy.device": resolved_device,
             },
         )
-        flags = [f"--{name}={_native_value(value)}" for name, value in flattened.items()]
+        flags = [f"--{name}={format_native_value(value)}" for name, value in flattened.items()]
         return run_worker(
             env,
             _WORKER,
@@ -322,62 +337,7 @@ def settings_to_flags(settings: Mapping[str, Any]) -> list[str]:
     Returns:
         One native ``--field=value`` token per setting.
     """
-    flattened: dict[str, object] = {}
-    _flatten_settings(settings, "", flattened)
-    return [f"--{name}={_native_value(value)}" for name, value in flattened.items()]
-
-
-def _flatten_settings(
-    settings: Mapping[str, Any],
-    prefix: str,
-    output: dict[str, object],
-    *,
-    depth: int = 0,
-) -> None:
-    if depth > _MAX_SETTING_DEPTH:
-        msg = f"LeRobot settings exceed the maximum nesting depth of {_MAX_SETTING_DEPTH}."
-        raise ValueError(msg)
-    for raw_name, value in settings.items():
-        if not isinstance(raw_name, str) or _SETTING_NAME_RE.fullmatch(raw_name) is None:
-            msg = f"Invalid LeRobot setting name {raw_name!r}."
-            raise ValueError(msg)
-        name = f"{prefix}.{raw_name}" if prefix else raw_name
-        if isinstance(value, Mapping):
-            _flatten_settings(value, name, output, depth=depth + 1)
-        else:
-            output[name] = value
-
-
-def _native_value(value: object) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if value is None:
-        return "null"
-    if isinstance(value, (list, tuple, dict)):
-        return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-    return str(value)
-
-
-def _resolve_worker_device(device: object, *, allowed: tuple[str, ...]) -> tuple[str, str]:
-    if not isinstance(device, str) or not device.strip() or device.strip().lower() == "auto":
-        accelerator = resolve_accelerator("auto", allowed=allowed)
-        return accelerator, accelerator
-
-    accelerator = _accelerator_for_device(device)
-    selected = resolve_accelerator(accelerator, allowed=allowed)
-    return device, selected
-
-
-def _accelerator_for_device(device: str) -> str:
-    normalized = device.strip().lower()
-    if normalized == "cpu":
-        return "cpu"
-    if normalized == "xpu" or normalized.startswith("xpu:"):
-        return "xpu"
-    if normalized == "cuda" or normalized.startswith("cuda:"):
-        return "cuda"
-    msg = f"Unsupported LeRobot device {device!r}; choose cpu, cuda, xpu, or auto."
-    raise ValueError(msg)
+    return _engine_settings_to_flags(settings, style="dotted", label="LeRobot")
 
 
 def _settings_device(flattened: Mapping[str, object]) -> str | None:
@@ -386,28 +346,6 @@ def _settings_device(flattened: Mapping[str, object]) -> str | None:
 
 
 _CLI_OPTIONS = ("--policy.device", "--policy.type", "--policy.path", "--config_path")
-
-
-def _cli_options(arguments: Sequence[str]) -> dict[str, str]:
-    """Collect the native options the engine reads, in ``--name=value`` or ``--name value`` form.
-
-    Returns:
-        The last value given for each option in :data:`_CLI_OPTIONS`.
-    """
-    found: dict[str, str] = {}
-    index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        for option in _CLI_OPTIONS:
-            if argument.startswith(f"{option}="):
-                found[option] = argument.partition("=")[2]
-                break
-            if argument == option and index + 1 < len(arguments):
-                index += 1
-                found[option] = arguments[index]
-                break
-        index += 1
-    return found
 
 
 def _asks_for_help(arguments: Sequence[str]) -> bool:
