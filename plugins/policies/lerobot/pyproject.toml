@@ -49,9 +49,9 @@ include = [
 "src/physicalai_lerobot_policy_plugin/env/uv.lock" = "src/physicalai_lerobot_policy_plugin/env/uv.lock"
 
 [tool.uv.sources]
-# shortcut: samet-akcay/physicalai fork (feat/unified-isolate-worker: unified isolate.Worker and Environment);
-# move to an openvinotoolkit/physicalai rev before merging.
-physicalai = { git = "https://github.com/samet-akcay/physicalai.git", rev = "785f01611d8a9de76dc31656440c9f5fda4a21e2" }
+# shortcut: n3puiol/physicalai fork PR #10 (feat/isolate-plugin-defaults: IsolatedRuntimeAdapter and
+# ctx.run_subprocess(..., parse_line=...)); switch to openvinotoolkit/physicalai once Runtime lands.
+physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "3ce1bf61c943d21e21af76e6a117e4084d7bd5a8" }
 # Keep the optional train extra on this checkout's Runtime source.
 physicalai-train = { path = "../../../library", editable = true }
 

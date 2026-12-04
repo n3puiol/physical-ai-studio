@@ -84,6 +84,8 @@ loggers = ["wandb>=0.22", "tensorboard>=2.20"]
 libero = ["hf-libero>=0.1.3,<0.2.0"]
 # LeRobot policies train through the engine in locked worker environments.
 lerobot = ["physicalai-lerobot-policy-plugin[train]"]
+# NVIDIA Isaac-GR00T N1.7: training and inference run in pinned worker environments.
+gr00t = ["physicalai-gr00t-policy-plugin[train]"]
 diffusion = ["diffusers>=0.38.0"]
 
 # VLA policy dependencies - these are heavy models with specific requirements.
@@ -255,10 +257,11 @@ explicit = false
 # Runtime main, for `physicalai.isolate` with its cache API and external interpreters (openvinotoolkit/physicalai#479,
 # openvinotoolkit/physicalai#490) and the task_index preprocessor (openvinotoolkit/physicalai#477);
 # move to the PyPI release once one includes them.
-# shortcut: samet-akcay/physicalai fork (feat/unified-isolate-worker: unified isolate.Worker and Environment);
-# move to an openvinotoolkit/physicalai rev before merging.
-physicalai = { git = "https://github.com/samet-akcay/physicalai.git", rev = "785f01611d8a9de76dc31656440c9f5fda4a21e2" }
+# shortcut: n3puiol/physicalai fork PR #10 (feat/isolate-plugin-defaults: IsolatedRuntimeAdapter and
+# ctx.run_subprocess(..., parse_line=...)); switch to openvinotoolkit/physicalai once Runtime lands.
+physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "3ce1bf61c943d21e21af76e6a117e4084d7bd5a8" }
 physicalai-lerobot-policy-plugin = { path = "../plugins/policies/lerobot", editable = true }
+physicalai-gr00t-policy-plugin = { path = "../plugins/policies/gr00t", editable = true }
 torchcodec = [
     { index = "pytorch-cpu", extra = "cpu" },
     { index = "pytorch-cu132", extra = "cu132" },
