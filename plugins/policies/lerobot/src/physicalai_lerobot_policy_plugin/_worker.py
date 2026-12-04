@@ -10,14 +10,13 @@ inherited terminal streams). Needs no imports from ``physicalai``.
 
 from __future__ import annotations
 
-import math
 import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
     from lerobot.configs.train import TrainPipelineConfig
 
@@ -51,7 +50,7 @@ def _require_supported_training(config: TrainPipelineConfig) -> None:
 
 
 @contextmanager
-def _capture_config(total_steps: list[int | None]) -> Iterator[list[TrainPipelineConfig]]:
+def _capture_config(total_steps: list[int | None]) -> Generator[list[TrainPipelineConfig], None, None]:
     from lerobot.configs.train import TrainPipelineConfig  # ruff: ignore[import-outside-top-level]
 
     original_validate = TrainPipelineConfig.validate
@@ -80,7 +79,7 @@ def _report_steps(
     train_module: _NativeTrainModule,
     ctx: Any,  # ruff: ignore[any-type]  # Worker context injected by physicalai.isolate.
     total_steps: list[int | None],
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     original_update = train_module.update_policy
 
     def report_update(*args: object, **kwargs: object) -> object:
@@ -109,7 +108,7 @@ def _report_steps(
         train_module.update_policy = original_update
 
 
-def _read_metrics(tracker: object) -> dict[str, float]:
+def _read_metrics(tracker: object) -> dict[str, object]:
     to_dict = getattr(tracker, "to_dict", None)
     if not callable(to_dict):
         msg = "LeRobot update tracker does not expose to_dict()."
@@ -118,15 +117,7 @@ def _read_metrics(tracker: object) -> dict[str, float]:
     if not isinstance(values, dict):
         msg = "LeRobot tracker to_dict() must return a dictionary."
         raise TypeError(msg)
-    return {
-        name: float(value)
-        for name, value in values.items()
-        if isinstance(name, str)
-        and name not in _NON_METRIC_FIELDS
-        and isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    }
+    return {name: value for name, value in values.items() if isinstance(name, str) and name not in _NON_METRIC_FIELDS}
 
 
 def train(

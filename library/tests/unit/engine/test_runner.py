@@ -6,12 +6,22 @@
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import pytest
 
-from physicalai.engine import BundledProject, Environment, SyncProfile, run_subprocess_job, visible_devices
+from physicalai.engine import (
+    BundledProject,
+    Environment,
+    SyncProfile,
+    read_run,
+    record_run,
+    run_job,
+    run_subprocess_job,
+    visible_devices,
+)
 from physicalai.engine._runner import _resolve_checkpoint
 from physicalai.engine._subprocess_worker import _regex_parser
 from physicalai.engine._subprocess_worker import run as run_subprocess_worker
@@ -166,3 +176,29 @@ def test_subprocess_worker_delegates_mapping_parser_when_runtime_supports_parse_
     record = parse_line("step=2/10 loss=0.42")
     assert isinstance(record, Mapping)
     assert dict(record) == {"step": 2, "total": 10, "loss": 0.42}
+
+
+def test_read_run_and_record_run_merge_and_replace(tmp_path: Path) -> None:
+    assert read_run(tmp_path) == {}
+    record_run(tmp_path, {"step": 10, "policy": "demo"})
+    assert read_run(tmp_path) == {"step": 10, "policy": "demo"}
+    record_run(tmp_path, {"environment": {"name": "default"}})
+    assert read_run(tmp_path) == {"step": 10, "policy": "demo", "environment": {"name": "default"}}
+    record_run(tmp_path, {"only": True}, merge=False)
+    assert read_run(tmp_path) == {"only": True}
+
+
+def test_run_job_forwards_project_to_external_interpreter(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "pyproject.toml").write_text("[project]\nname='p'\nversion='0.1.0'\n", encoding="utf-8")
+    (proj / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    worker = tmp_path / "worker.py"
+    worker.write_text(
+        "import os\ndef echo(ctx):\n    return os.environ.get('PHYSICALAI_WORKER_PROJECT')\n",
+        encoding="utf-8",
+    )
+    env = Environment(source=BundledProject(proj), profile=SyncProfile(), name="test")
+    assert run_job(env, worker, "echo", interpreter=sys.executable, project=checkout) == str(checkout)

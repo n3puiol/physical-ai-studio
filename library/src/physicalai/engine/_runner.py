@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -25,6 +26,52 @@ if TYPE_CHECKING:
 _ALL_VISIBLE_DEVICES = frozenset({"auto", "cuda", "gpu"})
 _GLOB_CHARS = frozenset("*?[")
 _SUBPROCESS_WORKER = Path(__file__).resolve().with_name("_subprocess_worker.py")
+RUN_RECORD_NAME = "physicalai_run.json"
+
+
+def read_run(directory: str | Path, *, filename: str = RUN_RECORD_NAME) -> dict[str, Any]:
+    """Read a training run record JSON file from *directory*, returning ``{}`` if absent.
+
+    Returns:
+        Parsed JSON object from ``<directory>/<filename>``, or an empty dictionary.
+
+    Raises:
+        TypeError: If the file does not contain a JSON object.
+    """
+    path = Path(directory).expanduser() / filename
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        msg = f"Expected a JSON object in {path}."
+        raise TypeError(msg)
+    return data
+
+
+def record_run(
+    directory: str | Path,
+    data: Mapping[str, Any],
+    *,
+    merge: bool = True,
+    filename: str = RUN_RECORD_NAME,
+) -> Path:
+    """Write or merge a training run record JSON file in *directory*.
+
+    Args:
+        directory: Run or checkpoint directory where *filename* is stored.
+        data: Key-value metadata to write.
+        merge: When ``True`` (default), merge *data* into any existing JSON object.
+        filename: Record filename (defaults to ``physicalai_run.json``).
+
+    Returns:
+        Path to the written record file.
+    """
+    root = Path(directory).expanduser()
+    record = read_run(root, filename=filename) if merge else {}
+    record.update(data)
+    target = root / filename
+    target.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return target
 
 
 def run_job(
@@ -39,6 +86,7 @@ def run_job(
     hooks: TrainHooks | None = None,
     accelerator: str = "auto",
     interpreter: str | Path | None = None,
+    project: str | Path | None = None,
     expected_version: str | Version | None = None,
     extra_env: Mapping[str, str] | None = None,
 ) -> Any:  # ruff: ignore[any-type]  # Worker jobs return framework-defined structured values.
@@ -56,7 +104,7 @@ def run_job(
         TrainingCancelledError: If *hooks* requested cancellation.
         RuntimeError: If the worker handler raised an exception.
     """
-    target = _resolve_target(env, accelerator, interpreter)
+    target = _resolve_target(env, accelerator, interpreter, project)
     variables = dict(os.environ)
     if extra_env:
         variables.update(extra_env)
@@ -109,6 +157,7 @@ def run_worker(
     hooks: TrainHooks | None = None,
     accelerator: str = "auto",
     interpreter: str | Path | None = None,
+    project: str | Path | None = None,
     expected_version: str | Version | None = None,
     extra_env: Mapping[str, str] | None = None,
 ) -> Run:
@@ -127,6 +176,7 @@ def run_worker(
         hooks=hooks,
         accelerator=accelerator,
         interpreter=interpreter,
+        project=project,
         expected_version=expected_version,
         extra_env=extra_env,
     )
@@ -140,7 +190,7 @@ def run_worker(
     )
 
 
-def run_subprocess_job(
+def run_subprocess_job(  # ruff: ignore[too-many-arguments]  # Keyword-only options mirror run_job + subprocess controls.
     env: Environment,
     command: Sequence[str],
     /,
@@ -156,6 +206,7 @@ def run_subprocess_job(
     hooks: TrainHooks | None = None,
     accelerator: str = "auto",
     interpreter: str | Path | None = None,
+    project: str | Path | None = None,
     expected_version: str | Version | None = None,
     extra_env: Mapping[str, str] | None = None,
 ) -> Run:
@@ -191,6 +242,7 @@ def run_subprocess_job(
         hooks=hooks,
         accelerator=accelerator,
         interpreter=interpreter,
+        project=project,
         expected_version=expected_version,
         extra_env=extra_env,
     )
@@ -214,6 +266,7 @@ def run_cli(
     kwargs: Mapping[str, Any] | None = None,
     accelerator: str = "auto",
     interpreter: str | Path | None = None,
+    project: str | Path | None = None,
     extra_env: Mapping[str, str] | None = None,
 ) -> int:
     """Run a native command or worker handler with inherited terminal streams.
@@ -224,7 +277,7 @@ def run_cli(
     Returns:
         The native exit status.
     """
-    target = _resolve_target(env, accelerator, interpreter)
+    target = _resolve_target(env, accelerator, interpreter, project)
     variables = {**os.environ, **(extra_env or {})}
     if entrypoint is None:
         return isolate.run_command(target, command, env=variables)
@@ -265,9 +318,10 @@ def _resolve_target(
     env: Environment,
     accelerator: str,
     interpreter: str | Path | None,
+    project: str | Path | None = None,
 ) -> isolate.PreparedEnvironment | isolate.ExternalInterpreter:
     if interpreter is not None:
-        return isolate.ExternalInterpreter(interpreter)
+        return isolate.ExternalInterpreter(interpreter, project=project)
     return env.prepare(accelerator)
 
 
@@ -365,4 +419,14 @@ def _resolve_checkpoint(output_dir: Path, checkpoint: str) -> Path | None:
     return resolved_matches[-1][1]
 
 
-__all__ = ["WorkerProtocolError", "run_cli", "run_job", "run_subprocess_job", "run_worker", "visible_devices"]
+__all__ = [
+    "RUN_RECORD_NAME",
+    "WorkerProtocolError",
+    "read_run",
+    "record_run",
+    "run_cli",
+    "run_job",
+    "run_subprocess_job",
+    "run_worker",
+    "visible_devices",
+]

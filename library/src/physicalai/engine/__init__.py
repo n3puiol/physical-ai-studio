@@ -41,8 +41,17 @@ from ._environment import (
     prune_prepared,
     supported_versions,
 )
-from ._packaging import copy_files, staged_package
-from ._runner import WorkerProtocolError, run_cli, run_job, run_subprocess_job, run_worker, visible_devices
+from ._packaging import copy_files, runtime_package, staged_package, write_manifest
+from ._runner import (
+    WorkerProtocolError,
+    read_run,
+    record_run,
+    run_cli,
+    run_job,
+    run_subprocess_job,
+    run_worker,
+    visible_devices,
+)
 from ._types import Capabilities, Enablement, Run, TrainHooks, TrainingCancelledError
 
 if TYPE_CHECKING:
@@ -369,12 +378,16 @@ __all__ = [
     "prepare",
     "prune",
     "prune_prepared",
+    "read_run",
+    "record_run",
     "resolve_accelerator",
     "run_cli",
     "run_job",
     "run_subprocess_job",
     "run_worker",
+    "runtime_package",
     "staged_package",
     "supported_versions",
     "visible_devices",
+    "write_manifest",
 ]

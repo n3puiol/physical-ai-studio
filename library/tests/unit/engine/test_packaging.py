@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
-from physicalai.engine import copy_files, staged_package
+from physicalai.engine import copy_files, runtime_package, staged_package, write_manifest
 
 
 def _checkpoint(root: Path) -> Path:
@@ -50,4 +51,42 @@ def test_staged_package_rejects_existing_and_nested_outputs(tmp_path: Path) -> N
     with pytest.raises(FileExistsError), staged_package(checkpoint):
         pass
     with pytest.raises(ValueError, match="contain one another"), staged_package(checkpoint / "export", sources=(checkpoint,)):
+        pass
+
+
+def test_runtime_package_and_write_manifest(tmp_path: Path) -> None:
+    output = tmp_path / "pkg"
+    with runtime_package(
+        output,
+        policy="demo",
+        backend="acme",
+        artifact="demo.acme",
+        created_by="acme-plugin",
+        callbacks=("acme.runtime.ResetCallback",),
+        postprocessors=({"type": "action_chunk_trimmer", "n_action_steps": 4},),
+    ) as artifact_dir:
+        (artifact_dir / "weights.bin").write_bytes(b"ok")
+
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["policy"]["name"] == "demo"
+    assert manifest["model"]["artifacts"] == {"acme": "demo.acme"}
+    assert manifest["model"]["callbacks"][0]["class_path"] == "acme.runtime.ResetCallback"
+    assert manifest["model"]["postprocessors"][0]["type"] == "action_chunk_trimmer"
+    assert manifest["metadata"]["created_by"] == "acme-plugin"
+    assert (output / "demo.acme" / "weights.bin").read_bytes() == b"ok"
+
+    # write_manifest standalone + unsafe artifact rejection
+    manual = tmp_path / "manual"
+    manual.mkdir()
+    written = write_manifest(manual, policy="p", backend="b", artifact="a", created_by="test")
+    assert written == manual / "manifest.json"
+    assert json.loads(written.read_text(encoding="utf-8"))["model"]["artifacts"] == {"b": "a"}
+
+    with pytest.raises(ValueError, match="safe relative path"), runtime_package(
+        tmp_path / "bad",
+        policy="p",
+        backend="b",
+        artifact="../escape",
+        created_by="test",
+    ):
         pass
