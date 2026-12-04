@@ -20,7 +20,12 @@ from importlib import resources  # nosemgrep  # Python 3.10+ only.
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from physicalai.inference.adapters.isolated import IsolatedRuntimeAdapter, LoadPlan, ResetCallback
+from physicalai.inference.adapters.isolated import (
+    RUNTIME_WORKER_KIT,
+    IsolatedRuntimeAdapter,
+    LoadPlan,
+    ResetCallback,
+)
 from physicalai.inference.adapters.registry import adapter_registry
 
 from . import environments
@@ -41,6 +46,7 @@ class Gr00tRuntimeAdapter(IsolatedRuntimeAdapter):
 
     entrypoint: ClassVar[str | os.PathLike[str] | Traversable] = resources.files(__package__) / "_worker"
     handler: ClassVar[str | None] = "gr00t_infer_worker:InferenceServer"
+    support_paths: ClassVar[tuple[str | os.PathLike[str] | Traversable, ...]] = (RUNTIME_WORKER_KIT,)
     video_batch_axis: ClassVar[bool] = True
     single_camera_fallback: ClassVar[bool] = True
 

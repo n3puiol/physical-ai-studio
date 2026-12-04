@@ -8,26 +8,32 @@ from __future__ import annotations
 import importlib
 import sys
 import threading
+from importlib import resources
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
+from physicalai.engine import ENGINE_WORKER_KIT
+from physicalai.inference.adapters.isolated import RUNTIME_WORKER_KIT
 
 _WORKER_DIR = Path(__file__).resolve().parents[1] / "src" / "physicalai_gr00t_policy_plugin" / "_worker"
 
 
 @pytest.fixture
 def workers(monkeypatch: pytest.MonkeyPatch) -> dict[str, ModuleType]:
-    """Import worker modules the way ``isolate.Worker`` does (with ``_worker/`` on ``sys.path``).
+    """Import worker modules the way ``isolate.Worker`` does (entrypoint ahead of support kits).
 
     Returns:
         The imported worker modules by name.
     """
-    monkeypatch.syspath_prepend(str(_WORKER_DIR))
-    names = ("gr00t_worker_common", "gr00t_infer_worker", "gr00t_export_worker", "gr00t_train_worker")
-    return {name: importlib.import_module(name) for name in names}
+    with resources.as_file(RUNTIME_WORKER_KIT) as runtime_kit_dir:
+        monkeypatch.syspath_prepend(str(ENGINE_WORKER_KIT))
+        monkeypatch.syspath_prepend(str(runtime_kit_dir))
+        monkeypatch.syspath_prepend(str(_WORKER_DIR))
+        names = ("gr00t_infer_worker", "gr00t_export_worker", "gr00t_train_worker")
+        return {name: importlib.import_module(name) for name in names}
 
 
 class _CancelledError(Exception):
@@ -37,8 +43,9 @@ class _CancelledError(Exception):
 
 
 class _FakeContext:
-    def __init__(self, *, hosted: bool = True) -> None:
+    def __init__(self, *, hosted: bool = True, project: Path | None = None) -> None:
         self.hosted = hosted
+        self.project = project
         self.cancelled = threading.Event()
         self.events: list[tuple[int, int | None, dict[str, float]]] = []
 
@@ -49,18 +56,6 @@ class _FakeContext:
     def raise_if_cancelled(self, step: int | None = None) -> None:
         if self.cancelled.is_set():
             raise _CancelledError(step)
-
-
-def test_source_dir_reads_physicalai_worker_project(
-    workers: dict[str, ModuleType],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    common = workers["gr00t_worker_common"]
-    monkeypatch.delenv("PHYSICALAI_WORKER_PROJECT", raising=False)
-    with pytest.raises(RuntimeError, match="PHYSICALAI_WORKER_PROJECT"):
-        common.source_dir()
-    monkeypatch.setenv("PHYSICALAI_WORKER_PROJECT", "/cache/gr00t/project")
-    assert common.source_dir() == Path("/cache/gr00t/project")
 
 
 def test_remote_code_is_refused_after_hardening(workers: dict[str, ModuleType]) -> None:
@@ -74,8 +69,8 @@ def test_remote_code_is_refused_after_hardening(workers: dict[str, ModuleType]) 
         and "get_class_from_dynamic_module" in getattr(module, "__dict__", {})
     }
     try:
-        workers["gr00t_worker_common"].disable_remote_code()
-        with pytest.raises(RuntimeError, match="disabled by the Physical AI GR00T plugin"):
+        workers["gr00t_infer_worker"].guard_remote_code()
+        with pytest.raises(RuntimeError, match="disabled by Physical AI"):
             dynamic.get_class_from_dynamic_module("x.Y", "repo")
         with pytest.raises(RuntimeError, match="disabled"):
             configuration_auto.get_class_from_dynamic_module("x.Y", "repo")
@@ -86,17 +81,17 @@ def test_remote_code_is_refused_after_hardening(workers: dict[str, ModuleType]) 
 
 def test_seeded_noise_is_identical_across_call_styles_devices_and_dtypes(workers: dict[str, ModuleType]) -> None:
     torch = pytest.importorskip("torch")
-    seeded_noise = workers["gr00t_infer_worker"]._seeded_noise
-    with seeded_noise(7):
+    seed_torch_rng = workers["gr00t_infer_worker"].seed_torch_rng
+    with seed_torch_rng(7, cpu_randn_only=True):
         native_style = torch.randn(size=(1, 4, 3), dtype=torch.bfloat16, device="cpu")
-    with seeded_noise(7):
+    with seed_torch_rng(7, cpu_randn_only=True):
         openvino_style = torch.randn(1, 4, 3, dtype=torch.float32)
-    with seeded_noise(8):
+    with seed_torch_rng(8, cpu_randn_only=True):
         other_seed = torch.randn(1, 4, 3)
     assert native_style.dtype == torch.bfloat16
     torch.testing.assert_close(native_style.float(), openvino_style.bfloat16().float())
     assert not torch.equal(openvino_style, other_seed)
-    with seeded_noise(None):
+    with seed_torch_rng(None, cpu_randn_only=True):
         assert torch.randn(2).shape == (2,)
 
 
@@ -106,8 +101,7 @@ def test_inference_server_loads_predicts_and_resets_directly(
     tmp_path: Path,
 ) -> None:
     infer = workers["gr00t_infer_worker"]
-    common = workers["gr00t_worker_common"]
-    monkeypatch.setattr(common, "disable_remote_code", lambda: None)
+    monkeypatch.setattr(infer, "guard_remote_code", lambda: None)
     monkeypatch.setattr(infer, "_torch_device", lambda requested: "cpu" if requested == "auto" else requested)
 
     resets: list[bool] = []
@@ -142,13 +136,16 @@ def test_inference_server_loads_predicts_and_resets_directly(
     monkeypatch.setitem(sys.modules, "gr00t.policy.gr00t_policy", fake_gr00t_policy)
 
     model_path = str(tmp_path / "model")
+    ctx = _FakeContext(project=tmp_path)
     server = infer.InferenceServer()
     with pytest.raises(RuntimeError, match="Load a GR00T package"):
         server.predict(video={}, state={}, task="t")
     with pytest.raises(ValueError, match="Unknown GR00T package format"):
-        server.load("onnx", model_path, "LIBERO_PANDA")
+        server.load(ctx, "onnx", model_path, "LIBERO_PANDA")
+    with pytest.raises(RuntimeError, match="PHYSICALAI_WORKER_PROJECT"):
+        server.load(_FakeContext(project=None), "openvino", model_path, "LIBERO_PANDA")
 
-    info = server.load("native", model_path, "LIBERO_PANDA")
+    info = server.load(ctx, "native", model_path, "LIBERO_PANDA")
     assert info["device"] == "cpu"
     assert info["video_keys"] == ["image"]
     assert info["action_horizon"] == 2
@@ -185,11 +182,9 @@ def test_export_worker_returns_verification_record_directly_without_sidecar(
     tmp_path: Path,
 ) -> None:
     export_worker = workers["gr00t_export_worker"]
-    common = workers["gr00t_worker_common"]
     lerobot_v3 = importlib.import_module("gr00t_lerobot_v3")
-    monkeypatch.setattr(common, "disable_remote_code", lambda: None)
+    monkeypatch.setattr(export_worker, "guard_remote_code", lambda: None)
     monkeypatch.setattr(lerobot_v3, "install", lambda: None)
-    monkeypatch.setenv("PHYSICALAI_WORKER_PROJECT", str(tmp_path))
 
     deployment = tmp_path / "scripts" / "deployment"
     deployment.mkdir(parents=True)
@@ -222,7 +217,17 @@ def test_export_worker_returns_verification_record_directly_without_sidecar(
     monkeypatch.setitem(sys.modules, "gr00t.data.embodiment_tags", embodiment_mod)
 
     out_dir = tmp_path / "ov_out"
+    with pytest.raises(RuntimeError, match="PHYSICALAI_WORKER_PROJECT"):
+        export_worker.export(
+            _FakeContext(project=None),
+            model_path=str(tmp_path / "ckpt"),
+            dataset_path=str(tmp_path / "ds"),
+            embodiment_tag="LIBERO_PANDA",
+            output_dir=str(out_dir),
+        )
+
     record = export_worker.export(
+        _FakeContext(project=tmp_path),
         model_path=str(tmp_path / "ckpt"),
         dataset_path=str(tmp_path / "ds"),
         embodiment_tag="LIBERO_PANDA",
@@ -255,7 +260,7 @@ def test_training_progress_reports_steps_metrics_and_cancellation(workers: dict[
 
     ctx = _FakeContext(hosted=True)
     state: dict[str, Any] = {}
-    trainer = workers["gr00t_train_worker"]._with_progress(Trainer, Callback, ctx, state)()
+    trainer = workers["gr00t_train_worker"].install_hf_progress(Trainer, ctx, callback_base=Callback, state=state)()
     callback = trainer.callbacks[0]
     control = SimpleNamespace(should_training_stop=False)
 
@@ -281,12 +286,10 @@ def test_train_worker_handles_hosted_and_direct_cli_modes(
     tmp_path: Path,
 ) -> None:
     train_worker = workers["gr00t_train_worker"]
-    common = workers["gr00t_worker_common"]
     lerobot_v3 = importlib.import_module("gr00t_lerobot_v3")
-    monkeypatch.setattr(common, "disable_remote_code", lambda: None)
+    monkeypatch.setattr(train_worker, "guard_remote_code", lambda: None)
     monkeypatch.setattr(lerobot_v3, "install", lambda: None)
     monkeypatch.setattr("importlib.metadata.version", lambda _name: "0.1.0")
-    monkeypatch.setenv("PHYSICALAI_WORKER_PROJECT", str(tmp_path))
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.delenv("WORLD_SIZE", raising=False)
 
@@ -335,29 +338,33 @@ experiment.run(cfg)
     monkeypatch.setitem(sys.modules, "transformers", transformers_mod)
 
     # Pre-cancelled hosted context stops before running launch_finetune.py.
-    cancelled_ctx = _FakeContext(hosted=True)
+    cancelled_ctx = _FakeContext(hosted=True, project=tmp_path)
     cancelled_ctx.cancelled.set()
     with pytest.raises(_CancelledError):
         train_worker.train(cancelled_ctx, ["--output-dir", str(tmp_path / "never")])
     assert not (tmp_path / "never").exists()
 
+    # Missing project fails clearly.
+    with pytest.raises(RuntimeError, match="PHYSICALAI_WORKER_PROJECT"):
+        train_worker.train(_FakeContext(hosted=True, project=None), ["--output-dir", str(tmp_path / "none")])
+
     # Hosted RPC run succeeds and writes physicalai_run.json.
     out = tmp_path / "run_out"
-    result = train_worker.train(_FakeContext(hosted=True), ["--output-dir", str(out)])
+    result = train_worker.train(_FakeContext(hosted=True, project=tmp_path), ["--output-dir", str(out)])
     assert result == {"output_dir": str(out.resolve()), "checkpoint": str(out.resolve())}
     assert (out / train_worker.RUN_INFO_NAME).is_file()
 
     # Multi-GPU guard refuses num_gpus > 1 without a distributed launcher.
     with pytest.raises(ValueError, match="num_gpus=2"):
-        train_worker.train(_FakeContext(hosted=True), ["--output-dir", str(out), "--two-gpus"])
+        train_worker.train(_FakeContext(hosted=True, project=tmp_path), ["--output-dir", str(out), "--two-gpus"])
 
     # Direct CLI mode propagates SystemExit codes cleanly (--help -> 0, bad flag -> 2).
     with pytest.raises(SystemExit) as help_exit:
-        train_worker.train(_FakeContext(hosted=False), ["--help"])
+        train_worker.train(_FakeContext(hosted=False, project=tmp_path), ["--help"])
     assert help_exit.value.code == 0
 
     with pytest.raises(SystemExit) as bad_exit:
-        train_worker.train(_FakeContext(hosted=False), ["--bad-flag"])
+        train_worker.train(_FakeContext(hosted=False, project=tmp_path), ["--bad-flag"])
     assert bad_exit.value.code == 2
 
 
@@ -413,5 +420,5 @@ def test_training_keeps_only_the_first_visible_gpu(
     """Several visible GPUs make Transformers' Trainer wrap GR00T in DataParallel, which GR00T can't run in."""
     environ = {"CUDA_VISIBLE_DEVICES": visible, "WORLD_SIZE": world_size}
     environ = {name: value for name, value in environ.items() if value is not None}
-    assert workers["gr00t_train_worker"].use_one_gpu(environ) == kept
+    assert workers["gr00t_train_worker"].single_gpu(environ) == kept
     assert environ["CUDA_VISIBLE_DEVICES"] == after

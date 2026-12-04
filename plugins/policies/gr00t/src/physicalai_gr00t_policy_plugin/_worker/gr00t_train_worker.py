@@ -19,9 +19,9 @@ export knows the dataset, embodiment, and pins that produced the checkpoint.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.metadata
 import json
-import math
 import os
 import runpy
 import sys
@@ -29,10 +29,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import gr00t_lerobot_v3 as lerobot_v3
-import gr00t_worker_common as common
+from hf_progress import install_hf_progress
+from runtime_kit import guard_remote_code
+from worker_utils import argv_context, patched, single_gpu
 
 if TYPE_CHECKING:
-    from collections.abc import MutableMapping, Sequence
+    from collections.abc import Sequence
 
 RUN_INFO_NAME = "physicalai_run.json"
 _BACKBONE_ENV = "PHYSICALAI_GR00T_BACKBONE_SOURCE"
@@ -50,15 +52,19 @@ def train(ctx: Any, argv: Sequence[str]) -> dict[str, str | None]:  # ruff: igno
         Mapping with ``output_dir`` and ``checkpoint`` paths.
 
     Raises:
-        RuntimeError: If native fine-tuning exited without building a training config.
+        RuntimeError: If the GR00T project path is unset or native fine-tuning
+            exited without building a training config.
     """
-    if (device := use_one_gpu(os.environ)) is not None:
+    if (device := single_gpu(os.environ)) is not None:
         print(f"GR00T fine-tunes on one GPU: CUDA_VISIBLE_DEVICES={device}", file=sys.stderr)
     ctx.raise_if_cancelled()
 
-    common.disable_remote_code()
+    guard_remote_code()
     lerobot_v3.install()
-    script = common.source_dir() / "gr00t" / "experiment" / "launch_finetune.py"
+    if ctx.project is None:
+        msg = "PHYSICALAI_WORKER_PROJECT must name the Isaac-GR00T checkout of this environment."
+        raise RuntimeError(msg)
+    script = Path(ctx.project) / "gr00t" / "experiment" / "launch_finetune.py"
     backbone = os.environ.get(_BACKBONE_ENV) or None
     state: dict[str, Any] = {}
 
@@ -66,11 +72,10 @@ def train(ctx: Any, argv: Sequence[str]) -> dict[str, str | None]:  # ruff: igno
     from transformers import AutoModel, TrainerCallback
 
     native_run = experiment.run
-    native_trainer = experiment.Gr00tTrainer
     native_from_pretrained = AutoModel.from_pretrained
 
     def run(config: Any) -> Any:  # ruff: ignore[any-type]
-        if config.training.num_gpus > 1 and not _distributed(os.environ):
+        if config.training.num_gpus > 1 and int(os.environ.get("WORLD_SIZE", "1")) <= 1:
             msg = (
                 f"num_gpus={config.training.num_gpus}: the GR00T plugin fine-tunes on one GPU. "
                 "Multi-GPU training (upstream's torchrun recipe) is not supported yet."
@@ -83,20 +88,18 @@ def train(ctx: Any, argv: Sequence[str]) -> dict[str, str | None]:  # ruff: igno
         state["output_dir"] = _output_dir(config)
         return native_run(config)
 
-    experiment.run = run
-    if backbone:
-        _override_checkpoint_backbone(AutoModel, backbone)
-    experiment.Gr00tTrainer = _with_progress(native_trainer, TrainerCallback, ctx, state)
+    def from_pretrained(*args: Any, **kwargs: Any) -> Any:  # ruff: ignore[any-type]
+        kwargs.setdefault("model_name", backbone)
+        return native_from_pretrained(*args, **kwargs)
 
-    original_argv = sys.argv
-    sys.argv = [str(script), *[str(token) for token in argv]]
-    try:
+    progress_trainer = install_hf_progress(experiment.Gr00tTrainer, ctx, callback_base=TrainerCallback, state=state)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patched(experiment, "run", run))
+        stack.enter_context(patched(experiment, "Gr00tTrainer", progress_trainer))
+        if backbone:
+            stack.enter_context(patched(AutoModel, "from_pretrained", from_pretrained))
+        stack.enter_context(argv_context([str(script), *(str(token) for token in argv)]))
         runpy.run_path(str(script), run_name="__main__")
-    finally:
-        sys.argv = original_argv
-        experiment.run = native_run
-        experiment.Gr00tTrainer = native_trainer
-        AutoModel.from_pretrained = native_from_pretrained  # type: ignore[method-assign]
 
     if "output_dir" not in state:
         msg = "Native fine-tuning finished without building a training configuration."
@@ -106,101 +109,6 @@ def train(ctx: Any, argv: Sequence[str]) -> dict[str, str | None]:  # ruff: igno
     if state.get("cancelled_step") is not None:
         ctx.raise_if_cancelled(state["cancelled_step"])
     return {"output_dir": str(output_dir), "checkpoint": str(output_dir)}
-
-
-def use_one_gpu(environ: MutableMapping[str, str]) -> str | None:
-    """Keep only the first visible GPU, unless a distributed launcher started this process.
-
-    In a single process, Transformers' ``Trainer`` spreads the model over every visible
-    GPU with ``nn.DataParallel``. GR00T does not support that: its ``device`` property
-    finds no parameters in the replicas and raises ``StopIteration``. Must run before
-    CUDA initializes.
-
-    Returns:
-        The device now in ``CUDA_VISIBLE_DEVICES``, or ``None`` if *environ* is unchanged.
-    """
-    if _distributed(environ):
-        return None
-    visible = environ.get("CUDA_VISIBLE_DEVICES")
-    if visible is None:
-        environ["CUDA_VISIBLE_DEVICES"] = "0"
-        return "0"
-    devices = [device.strip() for device in visible.split(",") if device.strip()]
-    if len(devices) <= 1:  # One device, or none: nothing to narrow.
-        return None
-    environ["CUDA_VISIBLE_DEVICES"] = devices[0]
-    return devices[0]
-
-
-def _distributed(environ: MutableMapping[str, str]) -> bool:
-    return int(environ.get("WORLD_SIZE", "1")) > 1
-
-
-def _override_checkpoint_backbone(auto_model: Any, backbone: str) -> None:  # ruff: ignore[any-type]
-    """Make checkpoint loading build the backbone from *backbone*.
-
-    The base checkpoint's ``config.json`` names the backbone repository used to
-    construct the backbone before checkpoint weights overwrite it. Passing
-    ``model_name`` updates that configuration attribute at load time.
-    """
-    native_from_pretrained = auto_model.from_pretrained
-
-    def from_pretrained(*args: Any, **kwargs: Any) -> Any:  # ruff: ignore[any-type]
-        kwargs.setdefault("model_name", backbone)
-        return native_from_pretrained(*args, **kwargs)
-
-    auto_model.from_pretrained = from_pretrained
-
-
-def _with_progress(trainer_class: type, callback_class: type, ctx: Any, state: dict[str, Any]) -> type:  # ruff: ignore[any-type]
-    """Add a callback that reports one progress event per optimizer step.
-
-    Transformers calls ``on_log`` after ``on_step_end`` for the same step, so a
-    step's event is held until its metrics arrive: at its own log, at the next
-    step, or when training ends.
-
-    Returns:
-        A trainer subclass that installs the progress callback.
-    """
-
-    class ProgressCallback(callback_class):  # type: ignore[misc,valid-type]
-        def __init__(self) -> None:
-            self.metrics: dict[str, float] = {}
-            self.pending: tuple[int, int | None] | None = None
-
-        def flush(self) -> None:
-            if self.pending is not None:
-                step, total = self.pending
-                ctx.progress(step, total, dict(self.metrics))
-                self.pending = None
-
-        def on_log(self, args: Any, train_state: Any, control: Any, logs: Any = None, **kwargs: Any) -> Any:  # ruff: ignore[any-type, unused-method-argument]
-            for name, value in (logs or {}).items():
-                if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-                    self.metrics[name] = float(value)
-            self.flush()
-            return control
-
-        def on_step_end(self, args: Any, train_state: Any, control: Any, **kwargs: Any) -> Any:  # ruff: ignore[any-type, unused-method-argument]
-            self.flush()
-            step = int(train_state.global_step)
-            state["global_step"] = step
-            self.pending = (step, int(train_state.max_steps) if train_state.max_steps else None)
-            if ctx.cancelled.is_set():
-                state["cancelled_step"] = step
-                control.should_training_stop = True
-            return control
-
-        def on_train_end(self, args: Any, train_state: Any, control: Any, **kwargs: Any) -> Any:  # ruff: ignore[any-type, unused-method-argument]
-            self.flush()
-            return control
-
-    class ProgressTrainer(trainer_class):  # type: ignore[misc,valid-type]
-        def __init__(self, *args: Any, **kwargs: Any) -> None:  # ruff: ignore[any-type]  # Forwarded unchanged to the native trainer.
-            super().__init__(*args, **kwargs)
-            self.add_callback(ProgressCallback())
-
-    return ProgressTrainer
 
 
 def _output_dir(config: Any) -> Path:  # ruff: ignore[any-type]

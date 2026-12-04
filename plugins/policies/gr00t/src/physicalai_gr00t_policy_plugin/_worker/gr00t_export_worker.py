@@ -14,13 +14,16 @@ from __future__ import annotations
 
 import math
 import sys
+from pathlib import Path
 from typing import Any
 
 import gr00t_lerobot_v3 as lerobot_v3
-import gr00t_worker_common as common
+from runtime_kit import guard_remote_code
+from worker_utils import patched
 
 
 def export(
+    ctx: Any,  # ruff: ignore[any-type]
     *,
     model_path: str,
     embodiment_tag: str,
@@ -34,10 +37,16 @@ def export(
 
     Returns:
         Export metadata and OpenVINO-versus-PyTorch verification metrics.
+
+    Raises:
+        RuntimeError: If ``ctx.project`` is unset.
     """
-    common.disable_remote_code()
+    guard_remote_code()
     lerobot_v3.install()  # The exporter reads dataset samples to capture and verify the model.
-    deployment = common.source_dir() / "scripts" / "deployment"
+    if ctx.project is None:
+        msg = "PHYSICALAI_WORKER_PROJECT must name the Isaac-GR00T checkout of this environment."
+        raise RuntimeError(msg)
+    deployment = Path(ctx.project) / "scripts" / "deployment"
     if str(deployment) not in sys.path:
         sys.path.insert(0, str(deployment))
     import export_ov_n1d7_single_ov as exporter
@@ -51,8 +60,7 @@ def export(
         captured["verification"] = metrics
         return metrics
 
-    exporter.verify_openvino_single_ov = verify
-    try:
+    with patched(exporter, "verify_openvino_single_ov", verify):
         config = exporter.ExportConfig(
             model_path=model_path,
             dataset_path=dataset_path,
@@ -63,8 +71,6 @@ def export(
             llm_lang_tokens=llm_lang_tokens,
         )
         exporter.main(config)
-    finally:
-        exporter.verify_openvino_single_ov = native_verify
     return {
         "output_name": config.output_name,
         "precision": config.precision,

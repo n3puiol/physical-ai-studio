@@ -11,17 +11,16 @@ Two package formats are supported:
 
 from __future__ import annotations
 
-import contextlib
 import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import gr00t_worker_common as common
 import numpy as np
+from runtime_kit import guard_remote_code, seed_torch_rng
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping
+    from collections.abc import Mapping
 
 
 class InferenceServer:
@@ -34,6 +33,7 @@ class InferenceServer:
 
     def load(
         self,
+        ctx: Any,  # ruff: ignore[any-type]
         format: str,  # ruff: ignore[builtin-argument-shadowing]  # Matches package descriptor field.
         path: str,
         embodiment_tag: str,
@@ -49,8 +49,9 @@ class InferenceServer:
 
         Raises:
             ValueError: If *format* is unknown.
+            RuntimeError: If loading OpenVINO without ``ctx.project``.
         """
-        common.disable_remote_code()
+        guard_remote_code()
         model_path = Path(path)
         started = time.monotonic()
         if format == "native":
@@ -64,8 +65,12 @@ class InferenceServer:
                 strict=True,
             )
         elif format == "openvino":
+            if ctx.project is None:
+                msg = "PHYSICALAI_WORKER_PROJECT must name the Isaac-GR00T checkout of this environment."
+                raise RuntimeError(msg)
             resolved_device = _openvino_device(device)
             self.policy = _load_openvino_policy(
+                Path(ctx.project),
                 model_path,
                 embodiment_tag,
                 resolved_device,
@@ -116,7 +121,7 @@ class InferenceServer:
             "language": {self.policy.language_key: [[str(task)]]},
         }
         started = time.monotonic()
-        with _seeded_noise(seed):
+        with seed_torch_rng(seed, cpu_randn_only=True):
             actions, _ = self.policy.get_action(observation)
         latency = time.monotonic() - started
         return {
@@ -131,6 +136,7 @@ class InferenceServer:
 
 
 def _load_openvino_policy(
+    project_dir: Path,
     path: Path,
     embodiment_tag: str,
     device: str,
@@ -141,7 +147,7 @@ def _load_openvino_policy(
     from gr00t.data.embodiment_tags import EmbodimentTag
     from gr00t.eval.run_gr00t_server import _load_policy_config_only  # ruff: ignore[import-private-name]
 
-    deployment = common.source_dir() / "scripts" / "deployment"
+    deployment = project_dir / "scripts" / "deployment"
     if str(deployment) not in sys.path:
         sys.path.insert(0, str(deployment))
     from ov_n1d7_forward import setup_openvino_models_n1d7_single
@@ -183,37 +189,3 @@ def _openvino_device(requested: str) -> str:
     if requested in {"auto", "", "cpu"}:
         return "CPU"
     return requested.upper()
-
-
-@contextlib.contextmanager
-def _seeded_noise(seed: int | None) -> Generator[None, None, None]:
-    """Draw GR00T's flow-matching noise from a seeded CPU generator.
-
-    Native and OpenVINO inference each draw one ``torch.randn`` tensor for the
-    initial action trajectory, but on different devices and dtypes. Generating
-    it on the CPU in float32 from the same seed gives both backends identical
-    noise, which makes their actions directly comparable.
-
-    Yields:
-        Control while ``torch.randn`` uses the seeded generator.
-    """
-    if seed is None:
-        yield
-        return
-    import torch
-
-    native_randn = torch.randn
-    generator = torch.Generator(device="cpu").manual_seed(int(seed))
-
-    def randn(*size: Any, **kwargs: Any) -> Any:  # ruff: ignore[any-type]
-        shape = kwargs.pop("size", None)
-        if shape is None:
-            shape = size[0] if len(size) == 1 and isinstance(size[0], (tuple, list, torch.Size)) else size
-        noise = native_randn(*tuple(shape), generator=generator, dtype=torch.float32)
-        return noise.to(device=kwargs.get("device") or "cpu", dtype=kwargs.get("dtype") or torch.float32)
-
-    torch.randn = randn
-    try:
-        yield
-    finally:
-        torch.randn = native_randn
