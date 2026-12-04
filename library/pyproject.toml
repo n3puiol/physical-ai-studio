@@ -259,7 +259,7 @@ explicit = false
 # move to the PyPI release once one includes them.
 # shortcut: n3puiol/physicalai fork (feat/isolate-plugin-defaults: isolate Wave 1 helpers & LoadPlan);
 # move to an openvinotoolkit/physicalai rev before merging.
-physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "85f37a16eeb274ff6f779746b31b0d074b05a4bf" }
+physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "42afee34a76551e7a0b4b07bce8733568f0b8283" }
 physicalai-lerobot-policy-plugin = { path = "../plugins/policies/lerobot", editable = true }
 physicalai-starvla-policy-plugin = { path = "../plugins/policies/starvla", editable = true }
 torchcodec = [

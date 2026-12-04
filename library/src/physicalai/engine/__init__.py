@@ -33,6 +33,15 @@ from physicalai.isolate import (
 )
 
 from . import _registry
+from ._config import (
+    DataclassCliConfig,
+    dataclass_json_schema,
+    flatten_dotted_settings,
+    format_native_value,
+    parse_cli_flags,
+    resolve_worker_device,
+    settings_to_flags,
+)
 from ._environment import (
     list_prepared,
     locked_version,
@@ -53,6 +62,8 @@ from ._runner import (
     visible_devices,
 )
 from ._types import Capabilities, Enablement, Run, TrainHooks, TrainingCancelledError
+
+ENGINE_WORKER_KIT: Path = Path(__file__).resolve().with_name("_worker_kit")
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -354,9 +365,11 @@ class TrainingEngine(Engine):
 
 
 __all__ = [
+    "ENGINE_WORKER_KIT",
     "BundledPatches",
     "BundledProject",
     "Capabilities",
+    "DataclassCliConfig",
     "Enablement",
     "Engine",
     "Environment",
@@ -373,19 +386,25 @@ __all__ = [
     "TrainingEngine",
     "WorkerProtocolError",
     "copy_files",
+    "dataclass_json_schema",
+    "flatten_dotted_settings",
+    "format_native_value",
     "list_prepared",
     "locked_version",
+    "parse_cli_flags",
     "prepare",
     "prune",
     "prune_prepared",
     "read_run",
     "record_run",
     "resolve_accelerator",
+    "resolve_worker_device",
     "run_cli",
     "run_job",
     "run_subprocess_job",
     "run_worker",
     "runtime_package",
+    "settings_to_flags",
     "staged_package",
     "supported_versions",
     "visible_devices",
