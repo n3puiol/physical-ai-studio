@@ -17,11 +17,12 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from physicalai.engine import write_manifest
 from physicalai.inference import InferenceModel
 
 from physicalai_starvla_policy_plugin import engine, environments, openvino_package, openvino_runtime
 from physicalai_starvla_policy_plugin._worker import starvla_openvino_pipeline as pipeline
-from physicalai_starvla_policy_plugin.package import ARTIFACT, IoSpec
+from physicalai_starvla_policy_plugin.package import ARTIFACT, RESET_CALLBACK, IoSpec
 
 VOCAB = {"[UNK]": 0, "<vs>": 1, "<img>": 2, "<ve>": 3, "pick": 4, "up": 5, "go": 6, "<q>": 7, "STATE": 8, "ACTION": 9}
 
@@ -243,11 +244,22 @@ class FakePipeline(pipeline.StarVLAPipeline):
         self.models = {"vision": vision, "llm": llm, "head": head}
 
 
+def _write_ov_manifest(package: Path, policy: str) -> None:
+    write_manifest(
+        package,
+        policy=policy,
+        backend=openvino_package.BACKEND,
+        artifact=openvino_package.OPENVINO_ARTIFACT,
+        created_by="physicalai-starvla-policy-plugin",
+        callbacks=(RESET_CALLBACK,),
+    )
+
+
 @pytest.fixture
 def ov_package(tmp_path: Path, descriptor: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> Path:
     package = tmp_path / "ov-export"
     _write_artifact(package / openvino_package.OPENVINO_ARTIFACT, descriptor)
-    openvino_package._write_manifest(package, "QwenGR00T")
+    _write_ov_manifest(package, "QwenGR00T")
     monkeypatch.setattr(openvino_runtime.pipeline, "StarVLAPipeline", FakePipeline)
     return package
 
@@ -557,7 +569,7 @@ def test_package_without_state_runs_without_it(
     package = tmp_path / "ov-stateless"
     descriptor = {**descriptor, "io": {**descriptor["io"], "state": {}}, "state": {"keys": []}}
     _write_artifact(package / openvino_package.OPENVINO_ARTIFACT, descriptor)
-    openvino_package._write_manifest(package, "QwenGR00T")
+    _write_ov_manifest(package, "QwenGR00T")
     monkeypatch.setattr(openvino_runtime.pipeline, "StarVLAPipeline", FakePipeline)
 
     with InferenceModel(package, seed=3) as model:
@@ -578,7 +590,7 @@ def test_state_tokens_match_starvlas_binning() -> None:
 def _install(tmp_path: Path, descriptor: dict, monkeypatch: pytest.MonkeyPatch, policy: str) -> Path:
     package = tmp_path / f"ov-{policy}"
     _write_artifact(package / openvino_package.OPENVINO_ARTIFACT, descriptor)
-    openvino_package._write_manifest(package, policy)
+    _write_ov_manifest(package, policy)
     monkeypatch.setattr(openvino_runtime.pipeline, "StarVLAPipeline", FakePipeline)
     return package
 

@@ -10,9 +10,11 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from physicalai.inference.utils import contained_path
+
 from ._worker import starvla_openvino_pipeline as pipeline
 from ._worker.starvla_worker_common import DEFAULT_BACKBONE, OPENVINO_EXPORT_POLICIES, unsupported_backbone
-from .package import ARTIFACT, IoSpec, contained_file, framework_from_config, parse_config_overrides, write_package
+from .package import ARTIFACT, RESET_CALLBACK, IoSpec, framework_from_config, parse_config_overrides, write_package
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -32,16 +34,16 @@ def load_openvino_descriptor(artifact: Path) -> dict[str, Any]:
         ValueError: If metadata, files, or the robot mapping are invalid.
     """
     artifact = artifact.resolve(strict=True)
-    contained_file(artifact, pipeline.DESCRIPTOR)
+    contained_path(artifact, pipeline.DESCRIPTOR, kind="file")
     descriptor = pipeline.load_descriptor(artifact)
     if descriptor.get("policy") not in OPENVINO_EXPORT_POLICIES or "validation" not in descriptor:
         msg = "Unsupported or unvalidated StarVLA OpenVINO package."
         raise ValueError(msg)
     for name in pipeline.MODELS:
-        contained_file(artifact, f"{name}.xml")
-        contained_file(artifact, f"{name}.bin")
-    contained_file(artifact, pipeline.EMBEDDINGS)
-    contained_file(artifact, pipeline.TOKENIZER)
+        contained_path(artifact, f"{name}.xml", kind="file")
+        contained_path(artifact, f"{name}.bin", kind="file")
+    contained_path(artifact, pipeline.EMBEDDINGS, kind="file")
+    contained_path(artifact, pipeline.TOKENIZER, kind="file")
     io = IoSpec.from_dict(descriptor.get("io"))
     for label, mapping in (("state", io.state), ("action", io.action)):
         widths = dict(descriptor[label]["keys"])
@@ -107,7 +109,11 @@ def write_openvino_package(
         msg = "image_size must be (height, width) in pixels."
         raise ValueError(msg)
     # Refuse bad overrides, other frameworks and backbones before staging a native package, which copies the backbone.
-    from physicalai.engine import run_job, staged_package  # ruff: ignore[import-outside-top-level]  # Export-only Studio import.
+    from physicalai.engine import (  # ruff: ignore[import-outside-top-level]  # Export-only Studio import.
+        run_job,
+        staged_package,
+        write_manifest,
+    )
 
     from . import environments  # ruff: ignore[import-outside-top-level]  # Keep Runtime OpenVINO import isolate-free.
 
@@ -153,27 +159,12 @@ def write_openvino_package(
             descriptor["config_overrides"] = native_descriptor["config_overrides"]
         descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
         load_openvino_descriptor(artifact)
-        _write_manifest(staged, policy)
+        write_manifest(
+            staged,
+            policy=policy,
+            backend=BACKEND,
+            artifact=OPENVINO_ARTIFACT,
+            created_by="physicalai-starvla-policy-plugin",
+            callbacks=(RESET_CALLBACK,),
+        )
     return destination
-
-
-def _write_manifest(package: Path, policy: str) -> None:
-    from physicalai.inference.manifest import (  # ruff: ignore[import-outside-top-level]  # Packaging-only Runtime imports.
-        ComponentSpec,
-        Manifest,
-        MetadataSpec,
-        ModelSpec,
-        PolicySource,
-        PolicySpec,
-    )
-
-    Manifest(
-        policy=PolicySpec(name=policy, source=PolicySource()),
-        model=ModelSpec(
-            artifacts={BACKEND: OPENVINO_ARTIFACT},
-            callbacks=[
-                ComponentSpec(class_path="physicalai_starvla_policy_plugin.runtime.StarVLAResetCallback", init_args={}),
-            ],
-        ),
-        metadata=MetadataSpec(created_by="physicalai-starvla-policy-plugin"),
-    ).save(package / "manifest.json")

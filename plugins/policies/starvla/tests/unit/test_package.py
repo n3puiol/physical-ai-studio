@@ -4,7 +4,7 @@
 """Package structure, allowlists, and untrusted descriptor validation."""
 
 import json
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -25,7 +25,7 @@ from physicalai_starvla_policy_plugin.package import (
 def test_package_roundtrip(package: Path, io: IoSpec) -> None:
     descriptor = load_descriptor(package / ARTIFACT)
     # The fixture run was trained without proprioceptive state (StarVLA's default), so the package maps none.
-    assert asdict(IoSpec.from_dict(descriptor["io"])) == json.loads(json.dumps(asdict(replace(io, state={}))))
+    assert IoSpec.from_dict(descriptor["io"]) == replace(io, state={})
     assert Manifest.load(package / "manifest.json").model.artifacts == {"starvla": ARTIFACT}
     assert (package / ARTIFACT / BACKBONE_DIR / "tokenizer.json").is_file()
     assert not list(package.rglob("*.py"))
@@ -50,7 +50,7 @@ def test_bad_descriptor(package: Path, field: str, value: object) -> None:
     data = json.loads(path.read_text())
     data[field] = value
     path.write_text(json.dumps(data))
-    with pytest.raises(ValueError, match=r"Unsupported|Package|paths|normalization|pins|mapping"):
+    with pytest.raises(ValueError, match=r"Unsupported|Package|paths|escapes|normalization|pins|mapping"):
         load_descriptor(path.parent)
 
 
@@ -202,7 +202,7 @@ def test_a_qwenfast_package_carries_its_fast_tokenizer_data(
     assert (artifact / "Qwen3-VL-Action" / "config.json").is_file()
     assert sorted(path.name for path in (artifact / "FAST").iterdir()) == sorted(FAST_TOKENIZER_FILES)
     (artifact / "FAST" / "tokenizer.json").unlink()
-    with pytest.raises(ValueError, match="missing"):
+    with pytest.raises(ValueError, match="does not exist"):
         load_descriptor(artifact)
 
 

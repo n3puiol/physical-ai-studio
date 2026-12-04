@@ -8,12 +8,11 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
-from physicalai.inference.utils.observation import extract_images, extract_task, to_hwc_uint8
+from physicalai.inference.utils import ModalityIoSpec, contained_path, pack_action_chunk, split_observation
 
 from ._worker.starvla_worker_common import (
     BACKBONES,
@@ -29,11 +28,14 @@ from ._worker.starvla_worker_common import (
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    import numpy as np
+
     from . import environments
 
 BACKEND = "starvla"
 ARTIFACT = "policy.starvla"
 RUN_INFO = "physicalai_run.json"
+RESET_CALLBACK = "physicalai_starvla_policy_plugin.runtime.StarVLAResetCallback"
 # StarVLA picks its VLM implementation by a substring of the backbone path (BACKBONES); packages name
 # the backbone folder after it and record that name as "backbone" in package.json. Packages without
 # the field hold Qwen3-VL.
@@ -59,12 +61,10 @@ PROTECTED_CONFIG_KEYS = (
     "datasets.vla_data.include_state",
 )
 _OVERRIDE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
-_SLICE_BOUNDS = 2
-_VECTOR_BATCH_RANK = 2
 
 
 @dataclass(frozen=True)
-class IoSpec:
+class IoSpec(ModalityIoSpec):
     """Map ordered StarVLA video/state/action keys to Runtime cameras and vector slices.
 
     State/action slices refer to the Runtime vectors, not normalized model values.
@@ -77,64 +77,31 @@ class IoSpec:
     action: dict[str, tuple[int, int]]
 
     def __post_init__(self) -> None:
-        """Reject ambiguous or incomplete robot mappings.
-
-        Raises:
-            ValueError: If keys or vector slices are invalid.
-        """
-        if not isinstance(self.cameras, dict) or not self.cameras:
-            msg = "At least one explicit camera mapping is required."
-            raise ValueError(msg)
-        if any(
-            not isinstance(k, str) or not k.startswith("video.") or not isinstance(v, str) or not v
-            for k, v in self.cameras.items()
-        ):
-            msg = "Cameras must map StarVLA video.<key> names to nonempty Runtime camera names."
-            raise ValueError(msg)
-        for label, mapping in (("state", self.state), ("action", self.action)):
-            if not isinstance(mapping, dict) or (label == "action" and not mapping):
-                msg = f"Invalid {label} mapping."
-                raise ValueError(msg)
-            spans = []
-            for key, bounds in mapping.items():
-                if not isinstance(key, str) or not key.startswith(f"{label}."):
-                    msg = f"Invalid {label} key {key!r}."
-                    raise ValueError(msg)
-                if (
-                    not isinstance(bounds, (list, tuple))
-                    or len(bounds) != _SLICE_BOUNDS
-                    or any(type(v) is not int for v in bounds)
-                    or not 0 <= bounds[0] < bounds[1]
-                ):
-                    msg = f"Invalid {label} slice for {key!r}."
-                    raise ValueError(msg)
-                spans.append(tuple(bounds))
-            end = 0
-            for start, stop in sorted(spans):
-                if start < end or (label == "action" and start != end):
-                    msg = f"Overlapping or incomplete {label} slices."
-                    raise ValueError(msg)
-                end = stop
-
-    @property
-    def action_dim(self) -> int:
-        """Width of the Runtime action vector."""
-        return max(end for _, end in self.action.values())
+        """Reject ambiguous or incomplete robot mappings."""
+        super().__post_init__()
+        self.validate(require_prefixes=True, allow_empty_state=True, contiguous_action=True)
 
     @classmethod
-    def from_dict(cls, value: object) -> IoSpec:
+    def from_dict(  # type: ignore[override]
+        cls,
+        data: Any,  # ruff: ignore[any-type]  # Untrusted JSON payload.
+        *,
+        require_prefixes: bool = True,
+        allow_empty_state: bool = True,
+        contiguous_action: bool = True,
+    ) -> IoSpec:
         """Validate the JSON form of an I/O mapping, which may come from an untrusted package.
 
         Returns:
             Validated mapping.
-
-        Raises:
-            ValueError: If the mapping is malformed.
         """
-        if not isinstance(value, dict) or set(value) != {"cameras", "state", "action"}:
-            msg = "I/O mapping needs cameras, state, and action entries."
-            raise ValueError(msg)
-        return cls(**value)
+        spec = ModalityIoSpec.from_dict(
+            data,
+            require_prefixes=require_prefixes,
+            allow_empty_state=allow_empty_state,
+            contiguous_action=contiguous_action,
+        )
+        return cls(cameras=spec.cameras, state=spec.state, action=spec.action)
 
 
 def config_value(config_yaml: str | Path | None, overrides: Sequence[str], key: str) -> str | None:
@@ -212,25 +179,6 @@ def checkpoint_uses_state(config_yaml: Path) -> bool:
     return trained_with_state(vla_data if isinstance(vla_data, dict) else {})
 
 
-def contained_file(root: Path, relative: object) -> Path:
-    """Resolve a package file, rejecting absolute paths and symlink escapes.
-
-    Returns:
-        Resolved file path inside the package.
-
-    Raises:
-        ValueError: If the path is invalid or missing.
-    """
-    if not isinstance(relative, str) or Path(relative).is_absolute():
-        msg = "Package paths must be relative strings."
-        raise ValueError(msg)
-    path = (root / relative).resolve()
-    if not path.is_relative_to(root.resolve()) or not path.is_file():
-        msg = "Package file is missing or escapes the artifact."
-        raise ValueError(msg)
-    return path
-
-
 def parse_config_overrides(overrides: Sequence[str]) -> list[tuple[str, Any]]:
     """Check ``KEY=VALUE`` config overrides, as StarVLA's ``--config_override`` takes them.
 
@@ -296,7 +244,7 @@ def load_descriptor(artifact: Path) -> dict[str, Any]:
     """
     from . import environments  # ruff: ignore[import-outside-top-level]  # Keep package.py free of isolate on import.
 
-    descriptor = json.loads(contained_file(artifact, "package.json").read_text())
+    descriptor = json.loads(contained_path(artifact, "package.json", kind="file").read_text())
     if (
         not isinstance(descriptor, dict)
         or type(descriptor.get("format_version")) is not int
@@ -317,12 +265,12 @@ def load_descriptor(artifact: Path) -> dict[str, Any]:
         msg = "An explicit normalization key is required."
         raise ValueError(msg)
     IoSpec.from_dict(descriptor.get("io"))
-    checkpoint = contained_file(artifact, descriptor.get("checkpoint"))
+    checkpoint = contained_path(artifact, descriptor.get("checkpoint"), kind="file")  # type: ignore[arg-type]
     if checkpoint.suffix != ".safetensors":
         msg = "Only safetensors checkpoints are supported."
         raise ValueError(msg)
-    contained_file(artifact, "model/config.yaml")
-    contained_file(artifact, "model/dataset_statistics.json")
+    contained_path(artifact, "model/config.yaml", kind="file")
+    contained_path(artifact, "model/dataset_statistics.json", kind="file")
     if "config_overrides" in descriptor:
         overrides = descriptor["config_overrides"]
         if not isinstance(overrides, list) or not overrides or not all(isinstance(item, str) for item in overrides):
@@ -330,13 +278,17 @@ def load_descriptor(artifact: Path) -> dict[str, Any]:
             raise ValueError(msg)
         parse_config_overrides(overrides)
     # A world model is a diffusers folder: model_index.json names its parts.
-    contained_file(artifact, f"{backbone}/{'model_index.json' if backbone in WORLD_MODEL_FOLDERS else 'config.json'}")
+    contained_path(
+        artifact,
+        f"{backbone}/{'model_index.json' if backbone in WORLD_MODEL_FOLDERS else 'config.json'}",
+        kind="file",
+    )
     if descriptor["policy"] == "QwenFast":
         if descriptor.get("fast_tokenizer") != FAST_DIR:
             msg = "QwenFast packages carry their FAST tokenizer."
             raise ValueError(msg)
         for name in FAST_TOKENIZER_FILES:
-            contained_file(artifact, f"{FAST_DIR}/{name}")
+            contained_path(artifact, f"{FAST_DIR}/{name}", kind="file")
     return descriptor
 
 
@@ -373,7 +325,7 @@ def write_package(
         raise ValueError(msg)
     run_dir = checkpoint.parents[1]
     for name in ("config.yaml", "dataset_statistics.json"):
-        contained_file(run_dir, name)
+        contained_path(run_dir, name, kind="file")
     backbone = backbone.expanduser().resolve(strict=True)
     spec, folder = _package_environment(run_dir / "config.yaml", backbone)
     if not checkpoint_uses_state(run_dir / "config.yaml"):
@@ -386,24 +338,31 @@ def write_package(
     if not any(backbone.rglob("*.safetensors") if folder in WORLD_MODEL_FOLDERS else backbone.glob("*.safetensors")):
         msg = "The local backbone must contain safetensors weights."
         raise ValueError(msg)
-    from physicalai.engine import staged_package  # ruff: ignore[import-outside-top-level]  # Export-only Studio import.
+    from physicalai.engine import runtime_package  # ruff: ignore[import-outside-top-level]  # Export-only Studio import.
 
     destination = output.expanduser().resolve()
-    with staged_package(output, sources=(checkpoint, backbone)) as staged:
-        artifact = staged / ARTIFACT
+    with runtime_package(
+        output,
+        policy=spec.policy,
+        backend=BACKEND,
+        artifact=ARTIFACT,
+        created_by="physicalai-starvla-policy-plugin",
+        callbacks=(RESET_CALLBACK,),
+        sources=(checkpoint, backbone),
+    ) as artifact:
         model = artifact / "model"
         (model / "checkpoints").mkdir(parents=True)
         shutil.copy2(checkpoint, model / "checkpoints" / "model.safetensors")
         shutil.copy2(run_dir / "dataset_statistics.json", model / "dataset_statistics.json")
         copy_config(run_dir / "config.yaml", model / "config.yaml", parsed_overrides)
         _copy_backbone(backbone, artifact / folder)
-        descriptor = {
+        descriptor: dict[str, Any] = {
             "format_version": 1,
             "policy": spec.policy,
             "environment": spec.provenance(),
             "checkpoint": "model/checkpoints/model.safetensors",
             "unnorm_key": unnorm_key,
-            "io": asdict(io),
+            "io": io.to_dict(),
             "backbone": folder,
         }
         if parsed_overrides:
@@ -415,7 +374,6 @@ def write_package(
             descriptor["fast_tokenizer"] = FAST_DIR
         (artifact / "package.json").write_text(json.dumps(descriptor, indent=2) + "\n")
         load_descriptor(artifact)
-        _write_manifest(staged, spec.policy)
     return destination
 
 
@@ -451,7 +409,7 @@ def _backbone_folder(backbone: Path, policy: str) -> tuple[str, str]:
             msg = f"{policy} needs a {WORLD_MODELS[kind][0]} world model. {problem}"
             raise ValueError(msg)
         return kind, WORLD_MODELS[kind][0]
-    config = json.loads(contained_file(backbone, "config.json").read_text())
+    config = json.loads(contained_path(backbone, "config.json", kind="file").read_text())
     problem = unsupported_backbone(config)
     if problem is not None:
         raise ValueError(problem)
@@ -517,47 +475,8 @@ def to_observation(inputs: Mapping[str, Any], io: IoSpec) -> dict[str, Any]:
 
     Returns:
         Named uint8 images, raw float32 states, and task text.
-
-    Raises:
-        KeyError: If a camera or state is missing.
-        ValueError: If state, image, or task values are invalid.
     """
-    images = extract_images(inputs)
-    video = {key: _image(np.asarray(images[camera])) for key, camera in io.cameras.items()}
-    state = {}
-    if io.state:
-        raw = inputs.get("state", inputs.get("observation.state"))
-        if raw is None:
-            msg = "Observation is missing state."
-            raise KeyError(msg)
-        vector = np.asarray(raw, dtype=np.float32)
-        if vector.ndim == _VECTOR_BATCH_RANK and vector.shape[0] == 1:
-            vector = vector[0]
-        width = max(end for _, end in io.state.values())
-        if vector.ndim != 1 or vector.size < width or not np.isfinite(vector).all():
-            msg = "Observation state must be a finite single vector covering the mapped slices."
-            raise ValueError(msg)
-        state = {key: vector[start:end][None].copy() for key, (start, end) in io.state.items()}
-    try:
-        task = extract_task(inputs)
-    except KeyError as exc:
-        msg = "Observation requires a task instruction string."
-        raise ValueError(msg) from exc
-    return {"video": video, "state": state, "task": task}
-
-
-def _image(image: np.ndarray) -> np.ndarray:
-    if not image.size or not np.isfinite(image).all():
-        msg = "Camera images need finite pixel values and 1, 3, or 4 channels."
-        raise ValueError(msg)
-    if image.dtype != np.uint8 and (not np.issubdtype(image.dtype, np.floating) or image.min() < 0 or image.max() > 1):
-        msg = "Images must be uint8 [0,255] or floating point [0,1]."
-        raise ValueError(msg)
-    try:
-        return to_hwc_uint8(image)
-    except ValueError as exc:
-        msg = f"Invalid camera images: {exc}"
-        raise ValueError(msg) from exc
+    return split_observation(inputs, io, strict_unit_float=True)
 
 
 def flatten_actions(actions: Mapping[str, Any], io: IoSpec) -> np.ndarray:
@@ -565,53 +484,5 @@ def flatten_actions(actions: Mapping[str, Any], io: IoSpec) -> np.ndarray:
 
     Returns:
         Finite float32 action chunk of shape (1, horizon, action_dim).
-
-    Raises:
-        ValueError: If action keys, shapes, or values are invalid.
     """
-    if set(actions) != set(io.action):
-        msg = "Worker action keys differ from the package mapping."
-        raise ValueError(msg)
-    chunk = None
-    for key, (start, end) in io.action.items():
-        value = np.asarray(actions[key], dtype=np.float32)
-        if (
-            value.ndim != _VECTOR_BATCH_RANK
-            or value.shape[1] != end - start
-            or not value.shape[0]
-            or not np.isfinite(value).all()
-        ):
-            msg = f"Invalid worker action shape or values for {key!r}."
-            raise ValueError(msg)
-        if chunk is None:
-            chunk = np.empty((1, value.shape[0], io.action_dim), dtype=np.float32)
-        if value.shape[0] != chunk.shape[1]:
-            msg = "Worker action groups have different horizons."
-            raise ValueError(msg)
-        chunk[0, :, start:end] = value
-    if chunk is None:  # IoSpec requires at least one action group.
-        msg = "The package maps no action groups."
-        raise ValueError(msg)
-    return chunk
-
-
-def _write_manifest(package: Path, policy: str) -> None:
-    from physicalai.inference.manifest import (  # ruff: ignore[import-outside-top-level]  # Packaging-only Runtime imports.
-        ComponentSpec,
-        Manifest,
-        MetadataSpec,
-        ModelSpec,
-        PolicySource,
-        PolicySpec,
-    )
-
-    Manifest(
-        policy=PolicySpec(name=policy, source=PolicySource()),
-        model=ModelSpec(
-            artifacts={BACKEND: ARTIFACT},
-            callbacks=[
-                ComponentSpec(class_path="physicalai_starvla_policy_plugin.runtime.StarVLAResetCallback", init_args={}),
-            ],
-        ),
-        metadata=MetadataSpec(created_by="physicalai-starvla-policy-plugin"),
-    ).save(package / "manifest.json")
+    return pack_action_chunk(actions, io, strict_finite=True)

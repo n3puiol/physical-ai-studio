@@ -3,6 +3,7 @@
 
 """Observation mappings and IsolatedRuntimeAdapter lifecycle with a real tiny worker process."""
 
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from physicalai.inference import InferenceModel
+from physicalai.inference.adapters.isolated import LoadPlan
 from physicalai.isolate import Environment
 
 from physicalai_starvla_policy_plugin import openvino_runtime, runtime
@@ -115,21 +117,25 @@ def standin_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     worker_dir.mkdir()
     (worker_dir / "starvla_infer_worker.py").write_text(_STANDIN_INFER_WORKER, encoding="utf-8")
     monkeypatch.setattr(runtime.StarVLARuntimeAdapter, "entrypoint", worker_dir)
-    original_environment = runtime.StarVLARuntimeAdapter.environment
+    original_prepare_load = runtime.StarVLARuntimeAdapter.prepare_load
 
-    def env_without_package(self: runtime.StarVLARuntimeAdapter, artifact: Path) -> Environment:
+    def plan_without_package(self: runtime.StarVLARuntimeAdapter, artifact: Path) -> LoadPlan:
         # Clear package verification only because the host test venv does not install `starvla`.
-        env = original_environment(self, artifact)
-        return Environment(
-            source=env.source,
-            profile=env.profile,
-            name=env.name,
-            owner=env.owner,
-            distribution=env.distribution,
-            package=None,
+        plan = original_prepare_load(self, artifact)
+        env = plan.env
+        return dataclasses.replace(
+            plan,
+            env=Environment(
+                source=env.source,
+                profile=env.profile,
+                name=env.name,
+                owner=env.owner,
+                distribution=env.distribution,
+                package=None,
+            ),
         )
 
-    monkeypatch.setattr(runtime.StarVLARuntimeAdapter, "environment", env_without_package)
+    monkeypatch.setattr(runtime.StarVLARuntimeAdapter, "prepare_load", plan_without_package)
     return worker_dir
 
 
