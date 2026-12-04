@@ -10,7 +10,8 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from physicalai.engine import copy_files, staged_package
+from physicalai.engine import copy_files, runtime_package
+from physicalai.inference.utils import contained_path
 
 from .policy_support import require_supported_policy, validate_processor_configs
 
@@ -35,20 +36,21 @@ def package_lerobot_checkpoint(source: Run | str | Path, output_dir: Path) -> Pa
 
     Returns:
         The completed Runtime package directory.
-
-    Raises:
-        FileExistsError: If *output_dir* already exists.
-        ValueError: If the policy type is not supported, or the model name, source tree, or
-            saved processors are unsafe or invalid.
     """
     native_dir = _native_model_directory(source)
     policy_name = require_supported_policy(_policy_name(native_dir))
     # Runtime loads these processors; fail here rather than when the package is loaded.
     validate_processor_configs(native_dir)
-    with staged_package(output_dir, sources=(native_dir,)) as package_root:
-        artifact_name = f"{policy_name}.lerobot"
-        copy_files(native_dir, package_root / artifact_name / "pretrained_model")
-        _write_manifest(package_root, policy_name, artifact_name)
+    with runtime_package(
+        output_dir,
+        policy=policy_name,
+        backend="lerobot",
+        artifact=f"{policy_name}.lerobot",
+        created_by="physicalai-lerobot-policy-plugin",
+        callbacks=(_RESET_CALLBACK,),
+        sources=(native_dir,),
+    ) as artifact_dir:
+        copy_files(native_dir, artifact_dir / "pretrained_model")
     return Path(output_dir).expanduser().resolve()
 
 
@@ -63,47 +65,31 @@ def _native_model_directory(source: Run | str | Path) -> Path:
 
     Raises:
         FileNotFoundError: If no native model config is present.
-        TypeError: If a Run does not contain a path-like checkpoint.
-        ValueError: If a candidate model folder escapes the source directory.
+        ValueError: If *source* is invalid or a candidate model folder escapes the source directory.
     """
-    if isinstance(source, (str, Path)):
-        source_path = Path(source).expanduser()
-    else:
-        if getattr(source, "framework", None) != "lerobot":
-            msg = "The source Run must belong to the 'lerobot' framework."
-            raise ValueError(msg)
-        checkpoint = getattr(source, "checkpoint", None)
-        if not isinstance(checkpoint, (str, Path)):
-            msg = "The LeRobot Run has no native checkpoint to export."
-            raise TypeError(msg)
-        source_path = Path(checkpoint).expanduser()
+    from .engine import LeRobotEngine  # ruff: ignore[import-outside-top-level]  # Avoid import cycle with engine.py.
 
-    if source_path.is_file():
-        if source_path.name not in {"config.json", "train_config.json"}:
-            msg = f"Expected a LeRobot model directory, got file {source_path.name!r}."
+    root = LeRobotEngine.checkpoint_path(source)
+    if root.is_file():
+        if root.name not in {"config.json", "train_config.json"}:
+            msg = f"Expected a LeRobot model directory, got file {root.name!r}."
             raise ValueError(msg)
-        source_path = source_path.parent
-
-    root = source_path.resolve(strict=True)
+        root = root.parent
     if not root.is_dir():
         msg = f"LeRobot checkpoint is not a directory: {root}"
         raise ValueError(msg)
 
-    candidates = (
-        root,
-        root / "pretrained_model",
-        root / "checkpoints" / "last" / "pretrained_model",
-    )
-    native_dir = next((candidate for candidate in candidates if (candidate / "config.json").is_file()), None)
-    if native_dir is None:
-        msg = f"No native LeRobot config.json found under {root}."
-        raise FileNotFoundError(msg)
+    if (root / "config.json").is_file():
+        return root
+    for rel in ("pretrained_model", "checkpoints/last/pretrained_model"):
+        candidate = root / rel
+        if candidate.exists() or candidate.is_symlink():
+            resolved = contained_path(root, rel, kind="dir")
+            if (resolved / "config.json").is_file():
+                return resolved
 
-    resolved_native_dir = native_dir.resolve(strict=True)
-    if not resolved_native_dir.is_relative_to(root):
-        msg = "The native LeRobot model directory escapes the supplied checkpoint directory."
-        raise ValueError(msg)
-    return resolved_native_dir
+    msg = f"No native LeRobot config.json found under {root}."
+    raise FileNotFoundError(msg)
 
 
 def _policy_name(native_dir: Path) -> str:
@@ -172,31 +158,3 @@ def _validate_policy_name(value: object) -> str:
         msg = f"LeRobot policy type must match [a-zA-Z0-9_-]{{1,64}}, got {value!r}."
         raise ValueError(msg)
     return value
-
-
-def _write_manifest(package_root: Path, policy_name: str, artifact_name: str) -> None:
-    """Write Runtime's manifest schema with the directory-suffix workaround.
-
-    Args:
-        package_root: Staging Runtime package directory.
-        policy_name: Validated native LeRobot policy type.
-        artifact_name: Directory name claimed by the LeRobot adapter suffix.
-    """
-    from physicalai.inference.manifest import (  # ruff: ignore[import-outside-top-level]
-        ComponentSpec,
-        Manifest,
-        MetadataSpec,
-        ModelSpec,
-        PolicySource,
-        PolicySpec,
-    )
-
-    manifest = Manifest(
-        policy=PolicySpec(name=policy_name, source=PolicySource()),
-        model=ModelSpec(
-            artifacts={"lerobot": artifact_name},
-            callbacks=[ComponentSpec(class_path=_RESET_CALLBACK, init_args={})],
-        ),
-        metadata=MetadataSpec(created_by="physicalai-lerobot-policy-plugin"),
-    )
-    manifest.save(package_root / "manifest.json")

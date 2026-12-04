@@ -255,9 +255,9 @@ explicit = false
 # Runtime main, for `physicalai.isolate` with its cache API and external interpreters (openvinotoolkit/physicalai#479,
 # openvinotoolkit/physicalai#490) and the task_index preprocessor (openvinotoolkit/physicalai#477);
 # move to the PyPI release once one includes them.
-# shortcut: samet-akcay/physicalai fork (feat/unified-isolate-worker: unified isolate.Worker and Environment);
+# shortcut: n3puiol/physicalai fork (feat/isolate-plugin-defaults: isolate Wave 1 helpers & LoadPlan);
 # move to an openvinotoolkit/physicalai rev before merging.
-physicalai = { git = "https://github.com/samet-akcay/physicalai.git", rev = "785f01611d8a9de76dc31656440c9f5fda4a21e2" }
+physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "85f37a16eeb274ff6f779746b31b0d074b05a4bf" }
 physicalai-lerobot-policy-plugin = { path = "../plugins/policies/lerobot", editable = true }
 torchcodec = [
     { index = "pytorch-cpu", extra = "cpu" },
