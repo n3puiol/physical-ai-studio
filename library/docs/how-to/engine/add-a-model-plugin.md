@@ -24,12 +24,12 @@ The LeRobot plugin (`plugins/policies/lerobot`) is a complete example. See
 
 ## Minimal pieces
 
-| Piece           | What the plugin writes                                                                                | Shared code it uses                                                                 |
-| --------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Locked env      | `env/pyproject.toml` + `uv.lock` (or a `GitProject` at a commit) declared as an `isolate.Environment` | `physicalai.isolate.Environment` (one canonical `Environment.key()` & cache labels) |
-| Worker handlers | Plain Python functions/classes (`train(ctx, ...)`, `export(...)`, ...) — zero `physicalai` imports    | `physicalai.isolate.Worker` (`PAI1` framing, private `O_CLOEXEC` stdio, checks)     |
-| Engine glue     | A `TrainingEngine` subclass (`policies()`, `config_schema()`, `run()`, `native_cli`)                  | `run_worker`, `run_job`, `run_cli`, `visible_devices` from `physicalai.engine`      |
-| Packaging       | `export()`: writes a self-contained Runtime package (OpenVINO IR / ONNX / native) + `manifest.json`   | `Engine.checkpoint_path`, `staged_package`, `copy_files` from `physicalai.engine`   |
+| Piece           | What the plugin writes                                                                                  | Shared code it uses                                                                 |
+| --------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Locked env      | `env/pyproject.toml` + `uv.lock` (or a `GitProject` at a commit) declared as an `isolate.Environment`   | `physicalai.isolate.Environment` (one canonical `Environment.key()` & cache labels) |
+| Worker handlers | Optional plain Python functions (`train(ctx, ...)`, `export(...)`) — or 0 LoC with `run_subprocess_job` | `physicalai.isolate.Worker` (`PAI1` framing, private `O_CLOEXEC` stdio, checks)     |
+| Engine glue     | A `TrainingEngine` subclass (`policies()`, `config_schema()`, `run()`, `native_cli`)                    | `run_subprocess_job`, `run_worker`, `run_job`, `run_cli`, `visible_devices`         |
+| Packaging       | `export()`: writes a self-contained Runtime package (OpenVINO IR / ONNX / native) + `manifest.json`     | `Engine.checkpoint_path`, `staged_package`, `copy_files` from `physicalai.engine`   |
 
 ### Locked environment
 
@@ -52,6 +52,43 @@ ENV = Environment(
 ```
 
 Ship `env/` in the wheel with `force-include`, as `plugins/policies/lerobot/pyproject.toml` does.
+
+### Zero-worker CLI training (`run_subprocess_job`)
+
+When a framework already ships a training CLI and does not need in-process Python patching, skip writing a training
+worker altogether and call `run_subprocess_job` directly from `Engine.run()`:
+
+```python
+from physicalai.engine import run_subprocess_job, visible_devices
+
+
+class AcmeEngine(TrainingEngine):
+    framework = "acme"
+    env = ENV
+    native_cli = "acme-train"
+
+    @classmethod
+    def run(cls, settings, *, dataset, output_dir, device, hooks=None, interpreter=None):
+        command = ["acme-train", f"--data={dataset}", f"--output={output_dir}", *to_flags(settings)]
+        return run_subprocess_job(
+            ENV,
+            command,
+            output_dir=output_dir,
+            checkpoint="checkpoint-*",  # exact relative path or glob (natural-sorted, confined to output_dir)
+            progress=r"step\s+(?P<step>\d+)/(?P<total>\d+).*loss=(?P<loss>[\d.eE+-]+)",
+            device="cuda",
+            hooks=hooks,
+            interpreter=interpreter,
+            extra_env=visible_devices(device),
+        )
+```
+
+- Pass `progress=` (regex with `(?P<step>...)`, optional `(?P<total>...)`, and float metric groups) **or**
+  `progress_key=` (for JSON-line loggers emitting `{"step": N, ...}`). Consecutive duplicate steps from `tqdm`
+  `\r` repaints are deduplicated automatically.
+- `run_subprocess_job` validates arguments fail-fast on the host, reuses `run_job` for cancellation
+  (`TrainingCancelledError`), stderr tails, hooks, and version checks, and resolves `checkpoint` relative to
+  `output_dir` after exit.
 
 ### Worker handlers (plain Python)
 
@@ -142,9 +179,10 @@ Core `physicalai.inference` (`InferenceModel`, `RuntimeAdapter`, `OpenVINOAdapte
 - **Tier 3 (Pure Edge):** Exported OpenVINO / ONNX packages load directly into `InferenceModel(export_dir)`
   in-process — `isolate` is never imported or invoked.
 - **Tier 1 / Tier 2 (Day-1 Native or Patched Hybrid):** Register a thin `RuntimeAdapter` under
-  `physicalai.inference.adapters` that composes `physicalai.isolate.Worker` directly (~40–60 LoC) and
-  implements `load()`, `predict()`, `reset()`, and `close()`. `InferenceModel.reset()` invokes
-  `adapter.reset()` automatically, so plugins do not need `*ResetCallback` manifest entries.
+  `physicalai.inference.adapters` that composes `physicalai.isolate.Worker` directly (~40–60 LoC) — or subclass
+  Runtime's `IsolatedRuntimeAdapter` once Runtime Phase A lands — and implements `load()`, `predict()`, `reset()`,
+  and `close()`. `InferenceModel.reset()` invokes `adapter.reset()` automatically, so plugins do not need
+  `*ResetCallback` manifest entries.
 - **Remote Deployment:** Any package loaded by `InferenceModel` can be served over Zenoh via
   `InferenceServer` and consumed from a constrained robot with `RemoteInferenceModel`.
 
@@ -160,9 +198,10 @@ the native reference policy, the Runtime input mapping, and the weights file. Re
 | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
 | Check or translate the native command line             | Override `cli()`; call `super().cli()` for the plain passthrough                                                              |
 | Map Studio settings to the model's own config          | `run()` and `config_schema()`                                                                                                 |
+| Train via a native CLI with zero custom worker code    | `run_subprocess_job(env, command, output_dir=..., checkpoint=..., progress=...)`                                              |
 | Train in process (patch the trainer, read its tracker) | Plain Python `train(ctx, ...)` calling `ctx.progress(...)` and `ctx.raise_if_cancelled(...)`                                  |
 | Same worker for `pai train` and Studio                 | `run_cli(env, argv, entrypoint=_WORKER)`: `ctx.hosted` is false and the worker gets the terminal foreground                   |
 | Structured export / schema / rollout jobs in a worker  | `run_job(env, entrypoint, "export_openvino", kwargs={...})` returns any JSON/NumPy dict directly                              |
 | Different dependencies per policy family               | `policy_envs` mapping policy names to `Environment`s                                                                          |
 | Patched framework or extra export formats              | `Enablement(env=Environment(source=GitProject(..., patches=...), profiles={...}), provides={"*": {"export": ("openvino",)}})` |
-| Environment variables or a user-managed interpreter    | `extra_env=`, `interpreter=` on `run_worker`, `run_job`, and `run_cli`                                                        |
+| Environment variables or a user-managed interpreter    | `extra_env=`, `interpreter=` on `run_subprocess_job`, `run_worker`, `run_job`, and `run_cli`                                  |

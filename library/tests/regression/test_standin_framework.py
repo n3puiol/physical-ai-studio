@@ -11,6 +11,7 @@ handler functions (zero ``physicalai`` imports inside the worker).
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from importlib.metadata import version
@@ -29,6 +30,7 @@ from physicalai.engine import (
     WorkerProtocolError,
     run_cli,
     run_job,
+    run_subprocess_job,
     run_worker,
 )
 
@@ -208,3 +210,129 @@ def test_command_line_runs_inherit_streams_and_return_the_native_status(
     assert StandIn.cli(["-c", "print('native'); raise SystemExit(5)"], interpreter=sys.executable) == 5
     assert run_cli(spec, [], entrypoint=worker, interpreter=sys.executable) == 4
     assert capfd.readouterr().out == "native\nhosted False\n"
+
+
+def _process_exited(pid: int, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.05)
+    return False
+
+
+def test_run_subprocess_job_parses_json_progress_and_resolves_checkpoint(
+    stand_in: tuple[Environment, Path],
+    tmp_path: Path,
+) -> None:
+    """``run_subprocess_job`` parses JSON-line progress with ``progress_key`` and resolves latest checkpoint."""
+    env, _ = stand_in
+    out_dir = tmp_path / "out"
+    script = (
+        "import json, pathlib, sys\n"
+        "out = pathlib.Path(sys.argv[1])\n"
+        "print(json.dumps({'event': 'start', 'step': 0}), flush=True)\n"
+        "print(json.dumps({'step': 1, 'loss': 1.0, 'lr': None}), flush=True)\n"
+        "print(json.dumps({'step': 2, 'loss': 0.5}), flush=True)\n"
+        "(out / 'checkpoint-900').mkdir(parents=True, exist_ok=True)\n"
+        "(out / 'checkpoint-1000').mkdir(parents=True, exist_ok=True)\n"
+    )
+    hooks = _Hooks()
+
+    run = run_subprocess_job(
+        env,
+        ["python", "-c", script, str(out_dir)],
+        output_dir=out_dir,
+        checkpoint="checkpoint-*",
+        progress_key="loss",
+        total=2,
+        device="cpu",
+        hooks=hooks,
+        interpreter=sys.executable,
+    )
+
+    assert hooks.steps == [(1, 2, {"loss": 1.0}), (2, 2, {"loss": 0.5})]
+    assert run == Run(framework="standin", output_dir=out_dir, checkpoint=(out_dir / "checkpoint-1000").resolve())
+
+
+def test_run_subprocess_job_parses_stderr_regex_and_deduplicates_tqdm_repaints(
+    stand_in: tuple[Environment, Path],
+) -> None:
+    """Regex progress merges stderr, deduplicates ``\\r`` repaints, and drops non-finite / bad floats."""
+    env, _ = stand_in
+    script = (
+        "import sys\n"
+        "sys.stderr.write('step 1/3 loss=1.50 lr=nan\\r')\n"
+        "sys.stderr.write('step 1/3 loss=1.40 lr=inf\\r')\n"
+        "sys.stderr.write('step 2/3 loss=0.75 lr=0.01\\r')\n"
+        "sys.stderr.write('step 3/3 loss=bad lr=0.005\\n')\n"
+        "sys.stderr.flush()\n"
+    )
+    hooks = _Hooks()
+
+    run = run_subprocess_job(
+        env,
+        ["python", "-c", script],
+        progress=r"step (?P<step>\d+)/(?P<total>\d+) loss=(?P<loss>\S+) lr=(?P<lr>\S+)",
+        merge_stderr=True,
+        device="cpu",
+        hooks=hooks,
+        interpreter=sys.executable,
+    )
+
+    assert run == Run(framework="standin", output_dir=None, checkpoint=None)
+    assert hooks.steps == [
+        (1, 3, {"loss": 1.5}),
+        (2, 3, {"loss": 0.75, "lr": 0.01}),
+        (3, 3, {"lr": 0.005}),
+    ]
+
+
+def test_run_subprocess_job_cancels_sigterm_ignoring_child_without_orphans(
+    stand_in: tuple[Environment, Path],
+    tmp_path: Path,
+) -> None:
+    """Cancellation via ``should_stop`` stops even a ``SIGTERM``-ignoring child and leaves no live PID."""
+    env, _ = stand_in
+    pid_file = tmp_path / "child.pid"
+    script = (
+        "import os, pathlib, signal, sys, time\n"
+        "if hasattr(signal, 'SIGTERM'):\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "sys.stderr.write('step 1/10 loss=0.5\\n')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(60)\n"
+    )
+    hooks = _Hooks(stop_after=1)
+    started = time.monotonic()
+
+    with pytest.raises(TrainingCancelledError) as cancelled:
+        run_subprocess_job(
+            env,
+            ["python", "-c", script, str(pid_file)],
+            progress=r"step (?P<step>\d+)/(?P<total>\d+) loss=(?P<loss>\S+)",
+            device="cpu",
+            hooks=hooks,
+            interpreter=sys.executable,
+        )
+
+    assert cancelled.value.step == 1
+    assert time.monotonic() - started < 15
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    assert _process_exited(child_pid), f"Child process {child_pid} is still alive after cancellation."
+
+
+def test_run_subprocess_job_reports_stderr_on_nonzero_exit(stand_in: tuple[Environment, Path]) -> None:
+    """Non-zero child exit raises ``RuntimeError`` containing the child's stderr output."""
+    env, _ = stand_in
+    script = "import sys; print('standin fatal stderr detail', file=sys.stderr, flush=True); raise SystemExit(3)"
+
+    with pytest.raises(RuntimeError, match="standin fatal stderr detail") as exc_info:
+        run_subprocess_job(env, ["python", "-c", script], device="cpu", interpreter=sys.executable)
+
+    assert "3" in str(exc_info.value)

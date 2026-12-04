@@ -42,7 +42,7 @@ from ._environment import (
     supported_versions,
 )
 from ._packaging import copy_files, staged_package
-from ._runner import WorkerProtocolError, run_cli, run_job, run_worker, visible_devices
+from ._runner import WorkerProtocolError, run_cli, run_job, run_subprocess_job, run_worker, visible_devices
 from ._types import Capabilities, Enablement, Run, TrainHooks, TrainingCancelledError
 
 if TYPE_CHECKING:
@@ -372,6 +372,7 @@ __all__ = [
     "resolve_accelerator",
     "run_cli",
     "run_job",
+    "run_subprocess_job",
     "run_worker",
     "staged_package",
     "supported_versions",
