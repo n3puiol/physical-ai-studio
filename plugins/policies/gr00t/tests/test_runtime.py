@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
@@ -16,7 +17,8 @@ from typing import Any
 
 import numpy as np
 import pytest
-from physicalai.inference.adapters.isolated import IsolatedRuntimeAdapter, ResetCallback
+from physicalai.inference.adapters.isolated import IsolatedRuntimeAdapter, LoadPlan, ResetCallback
+from physicalai.inference.utils import pack_action_chunk, split_observation
 from physicalai.isolate import Environment
 
 from physicalai_gr00t_policy_plugin import environments, package, runtime
@@ -130,16 +132,20 @@ def _standin_adapter_class(tmp_path: Path) -> type[runtime.Gr00tRuntimeAdapter]:
     class _StandInAdapter(runtime.Gr00tRuntimeAdapter):
         entrypoint = worker_dir
 
-        def environment(self, artifact: Path) -> Environment:
+        def prepare_load(self, artifact: Path) -> LoadPlan:
             # Clear package verification only because the host test venv does not install `gr00t`.
-            env = super().environment(artifact)
-            return Environment(
-                source=env.source,
-                profile=env.profile,
-                name=env.name,
-                owner=env.owner,
-                distribution=env.distribution,
-                package=None,
+            plan = super().prepare_load(artifact)
+            env = plan.env
+            return dataclasses.replace(
+                plan,
+                env=Environment(
+                    source=env.source,
+                    profile=env.profile,
+                    name=env.name,
+                    owner=env.owner,
+                    distribution=env.distribution,
+                    package=None,
+                ),
             )
 
     return _StandInAdapter
@@ -148,7 +154,7 @@ def _standin_adapter_class(tmp_path: Path) -> type[runtime.Gr00tRuntimeAdapter]:
 def test_runtime_observations_become_gr00t_modalities() -> None:
     front = np.full((4, 5, 3), 7, dtype=np.uint8)
     wrist_chw = np.full((3, 4, 5), 0.5, dtype=np.float32)
-    observation = runtime.to_gr00t_observation(
+    observation = split_observation(
         {
             "images": {"front": front},
             "observation.images.wrist": wrist_chw,
@@ -156,6 +162,8 @@ def test_runtime_observations_become_gr00t_modalities() -> None:
             "task": ["stack the cups"],
         },
         SPEC,
+        video_batch_axis=True,
+        single_camera_fallback=True,
     )
     assert observation["video"]["image"].shape == (1, 4, 5, 3)
     np.testing.assert_array_equal(observation["video"]["image"][0], front)
@@ -170,7 +178,12 @@ def test_runtime_observations_become_gr00t_modalities() -> None:
 def test_a_single_camera_image_feeds_the_only_mapped_camera() -> None:
     spec = IoSpec(cameras={"image": "front"}, state=SPEC.state, action=SPEC.action)
     front = np.full((1, 4, 5, 3), 9, dtype=np.uint8)
-    observation = runtime.to_gr00t_observation({"images": front, "state": np.zeros((1, 3)), "task": ["t"]}, spec)
+    observation = split_observation(
+        {"images": front, "state": np.zeros((1, 3)), "task": ["t"]},
+        spec,
+        video_batch_axis=True,
+        single_camera_fallback=True,
+    )
     np.testing.assert_array_equal(observation["video"]["image"], front)
 
 
@@ -197,11 +210,11 @@ def test_a_single_camera_image_feeds_the_only_mapped_camera() -> None:
 )
 def test_incomplete_observations_are_rejected(inputs: dict, error: type[Exception], match: str) -> None:
     with pytest.raises(error, match=match):
-        runtime.to_gr00t_observation(inputs, SPEC)
+        split_observation(inputs, SPEC, video_batch_axis=True, single_camera_fallback=True)
 
 
 def test_actions_are_flattened_by_their_modality_slices() -> None:
-    chunk = runtime.flatten_actions(
+    chunk = pack_action_chunk(
         {"gripper": np.full((4, 1), 9.0, dtype=np.float32), "x": np.arange(4, dtype=np.float32)[:, None]},
         SPEC,
     )
@@ -209,7 +222,7 @@ def test_actions_are_flattened_by_their_modality_slices() -> None:
     np.testing.assert_array_equal(chunk[0, :, 0], [0, 1, 2, 3])
     np.testing.assert_array_equal(chunk[0, :, 1], [9, 9, 9, 9])
     with pytest.raises(ValueError, match="expected"):
-        runtime.flatten_actions({"x": np.zeros((4, 1)), "gripper": np.zeros((4, 2))}, SPEC)
+        pack_action_chunk({"x": np.zeros((4, 1)), "gripper": np.zeros((4, 2))}, SPEC)
 
 
 def test_adapter_declarations_and_load_guard() -> None:

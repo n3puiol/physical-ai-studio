@@ -21,6 +21,8 @@ from physicalai.engine import (
     Run,
     TrainHooks,
     TrainingEngine,
+    read_run,
+    record_run,
     run_cli,
     run_job,
     run_worker,
@@ -30,7 +32,7 @@ from physicalai.engine import (
 from . import environments
 from .config import Gr00tTrainConfig
 from .environments import FORMAT_NATIVE, FORMAT_OPENVINO, FRAMEWORK, NATIVE, OPENVINO, WORKER_DIR
-from .package import POLICY, IoSpec, read_run_info, write_native_package, write_openvino_package
+from .package import POLICY, RUN_INFO_NAME, IoSpec, write_native_package, write_openvino_package
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -38,7 +40,6 @@ if TYPE_CHECKING:
     from .package import BinaryGripper
 
 BACKBONE_SOURCE_ENV = "PHYSICALAI_GR00T_BACKBONE_SOURCE"
-_RUN_INFO = "physicalai_run.json"
 
 OPENVINO_ENABLEMENT = Enablement(
     name=OPENVINO.name or "robotics-ai-suite-openvino",
@@ -97,9 +98,6 @@ class Gr00tEngine(TrainingEngine):
                 variables[BACKBONE_SOURCE_ENV] = config.backbone_source
         else:
             argv = [str(token) for token in config]
-        project = environments.resolve_project(self._interpreter, self._project)
-        if project is not None:
-            variables[environments.PROJECT_ENV] = str(project)
         run = run_worker(
             NATIVE,
             WORKER_DIR,
@@ -109,10 +107,11 @@ class Gr00tEngine(TrainingEngine):
             hooks=hooks,
             accelerator="cuda",
             interpreter=self._interpreter,
+            project=self._project,
             extra_env=variables,
         )
-        if run.checkpoint is not None:
-            _record_environment(run.checkpoint, NATIVE)
+        if run.checkpoint is not None and (run.checkpoint / RUN_INFO_NAME).is_file():
+            record_run(run.checkpoint, {"environment": environments.provenance(NATIVE)}, filename=RUN_INFO_NAME)
         return run
 
     @classmethod
@@ -122,8 +121,6 @@ class Gr00tEngine(TrainingEngine):
         Returns:
             The native command's exit status.
         """
-        project = environments.resolve_project(interpreter)
-        extra_env = {environments.PROJECT_ENV: str(project)} if project is not None else None
         return run_cli(
             NATIVE,
             argv,
@@ -131,7 +128,6 @@ class Gr00tEngine(TrainingEngine):
             handler="gr00t_train_worker",
             accelerator="cuda",
             interpreter=interpreter,
-            extra_env=extra_env,
         )
 
     @classmethod
@@ -263,8 +259,6 @@ class Gr00tEngine(TrainingEngine):
         run_info = _run_info(checkpoint, embodiment_tag)
         io = _io_spec(run_info, dataset_path)
         sample = dataset_path or run_info.get("dataset_path")
-        checkout = environments.resolve_project(interpreter, project)
-        extra_env = {environments.PROJECT_ENV: str(checkout)} if checkout is not None else None
 
         def export(ov_dir: Path) -> dict[str, Any]:
             return run_job(
@@ -284,7 +278,7 @@ class Gr00tEngine(TrainingEngine):
                 device="cpu",
                 accelerator="cpu",
                 interpreter=interpreter,
-                extra_env=extra_env,
+                project=project,
             )
 
         return write_openvino_package(
@@ -323,15 +317,6 @@ class Gr00tEngine(TrainingEngine):
         return Gr00tTrainConfig.json_schema()
 
 
-def _record_environment(checkpoint: Path, env: Environment) -> None:
-    path = checkpoint / _RUN_INFO
-    if not path.is_file():
-        return
-    info = json.loads(path.read_text(encoding="utf-8"))
-    info["environment"] = environments.provenance(env)
-    path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
-
-
 def _checkpoint(source: Run | str | Path) -> Path:
     checkpoint = Gr00tEngine.checkpoint_path(source)
     if not (checkpoint / "config.json").is_file():
@@ -341,7 +326,7 @@ def _checkpoint(source: Run | str | Path) -> Path:
 
 
 def _run_info(checkpoint: Path, embodiment_tag: str | None) -> dict[str, Any]:
-    run_info = read_run_info(checkpoint)
+    run_info = read_run(checkpoint, filename=RUN_INFO_NAME)
     if embodiment_tag is not None:
         run_info["embodiment_tag"] = embodiment_tag
     if not run_info.get("embodiment_tag"):
@@ -362,4 +347,4 @@ def _io_spec(run_info: Mapping[str, Any], dataset_path: str | Path | None) -> Io
     if not modality.is_file():
         msg = f"Dataset modality file not found: {modality}"
         raise FileNotFoundError(msg)
-    return IoSpec.from_modality(modality)
+    return IoSpec.from_modality_json(modality)

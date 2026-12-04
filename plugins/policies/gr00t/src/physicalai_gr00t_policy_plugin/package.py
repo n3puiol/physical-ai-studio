@@ -24,6 +24,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from physicalai.inference.utils import ModalityIoSpec as IoSpec
+from physicalai.inference.utils import contained_path
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
@@ -51,70 +54,6 @@ _NATIVE_FILES = (
     RUN_INFO_NAME,
 )
 _PROCESSOR_FILES = ("processor_config.json", "statistics.json", "embodiment_id.json")
-
-
-@dataclass(frozen=True)
-class IoSpec:
-    """Map Runtime observations and actions to GR00T modality keys.
-
-    Attributes:
-        cameras: GR00T video key to Runtime camera name.
-        state: GR00T state key to its ``[start, end)`` slice of the Runtime state vector.
-        action: GR00T action key to its ``[start, end)`` slice of the flat Runtime action.
-    """
-
-    cameras: dict[str, str]
-    state: dict[str, tuple[int, int]]
-    action: dict[str, tuple[int, int]]
-
-    @property
-    def state_dim(self) -> int:
-        """Length of the Runtime state vector."""
-        return max(end for _, end in self.state.values())
-
-    @property
-    def action_dim(self) -> int:
-        """Length of one flat Runtime action."""
-        return max(end for _, end in self.action.values())
-
-    @classmethod
-    def from_modality(cls, path: Path) -> IoSpec:
-        """Derive the mapping from a dataset's ``meta/modality.json`` (LeRobot v2.1 or v3.0).
-
-        Returns:
-            The I/O mapping recorded in the dataset.
-        """
-        modality = json.loads(path.read_text(encoding="utf-8"))
-        cameras = {
-            key: str(spec.get("original_key", f"observation.images.{key}")).removeprefix("observation.images.")
-            for key, spec in modality["video"].items()
-        }
-        return cls(cameras=cameras, state=_slices(modality["state"]), action=_slices(modality["action"]))
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable mapping.
-
-        Returns:
-            Mapping with ``cameras``, ``state``, and ``action`` entries.
-        """
-        return {
-            "cameras": dict(self.cameras),
-            "state": {key: list(bounds) for key, bounds in self.state.items()},
-            "action": {key: list(bounds) for key, bounds in self.action.items()},
-        }
-
-    @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> IoSpec:
-        """Rebuild a mapping written by :meth:`to_dict`.
-
-        Returns:
-            The parsed mapping.
-        """
-        return cls(
-            cameras={str(key): str(camera) for key, camera in value["cameras"].items()},
-            state=_slices(value["state"]),
-            action=_slices(value["action"]),
-        )
 
 
 @dataclass(frozen=True)
@@ -153,8 +92,9 @@ def read_run_info(checkpoint: Path) -> dict[str, Any]:
     Returns:
         The training record, or an empty mapping for checkpoints trained elsewhere.
     """
-    path = checkpoint / RUN_INFO_NAME
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    from physicalai.engine import read_run  # ruff: ignore[import-outside-top-level]  # Keep package.py Runtime-safe.
+
+    return read_run(checkpoint, filename=RUN_INFO_NAME)
 
 
 def write_native_package(
@@ -282,10 +222,11 @@ def load_descriptor(artifact: Path) -> dict[str, Any]:
     if descriptor.get("format") not in {FORMAT_NATIVE, FORMAT_OPENVINO}:
         msg = f"Unknown GR00T package format {descriptor.get('format')!r}."
         raise ValueError(msg)
-    model_dir = (artifact / descriptor["model_dir"]).resolve()
-    if not model_dir.is_relative_to(artifact.resolve()) or not model_dir.is_dir():
+    try:
+        contained_path(artifact, descriptor.get("model_dir", ""), kind="dir")
+    except ValueError as exc:
         msg = "GR00T package model directory is missing or escapes the artifact."
-        raise ValueError(msg)
+        raise ValueError(msg) from exc
     environment = descriptor.get("environment")
     if not isinstance(environment, dict) or not isinstance(environment.get("name"), str):
         msg = "GR00T package descriptor does not record its worker environment."
@@ -303,13 +244,20 @@ def _write_package(
     sources: Iterable[Path] = (),
 ) -> Path:
     from physicalai.engine import (  # ruff: ignore[import-outside-top-level]  # Training/packaging only.
-        staged_package,
+        runtime_package,
     )
 
     destination = Path(output).expanduser()
-    with staged_package(destination, sources=sources) as staged:
-        artifact = staged / ARTIFACT_NAME
-        artifact.mkdir(parents=True)
+    with runtime_package(
+        destination,
+        policy=POLICY,
+        backend=BACKEND,
+        artifact=ARTIFACT_NAME,
+        created_by="physicalai-gr00t-policy-plugin",
+        callbacks=(_RESET_CALLBACK,),
+        postprocessors=postprocessors,
+        sources=sources,
+    ) as artifact:
         details = populate(artifact)
         descriptor = {
             "format_version": _FORMAT_VERSION,
@@ -322,7 +270,6 @@ def _write_package(
             **details,
         }
         (artifact / DESCRIPTOR_NAME).write_text(json.dumps(descriptor, indent=2) + "\n", encoding="utf-8")
-        _write_manifest(staged, postprocessors)
     return destination
 
 
@@ -358,28 +305,6 @@ def _postprocessors(io: IoSpec, n_action_steps: int | None, gripper: BinaryGripp
     return specs
 
 
-def _write_manifest(package: Path, postprocessors: list[dict[str, Any]]) -> None:
-    from physicalai.inference.manifest import (  # ruff: ignore[import-outside-top-level]  # Runtime import only when packaging.
-        ComponentSpec,
-        Manifest,
-        MetadataSpec,
-        ModelSpec,
-        PolicySource,
-        PolicySpec,
-    )
-
-    manifest = Manifest(
-        policy=PolicySpec(name=POLICY, source=PolicySource()),
-        model=ModelSpec(
-            artifacts={BACKEND: ARTIFACT_NAME},
-            postprocessors=[ComponentSpec(**spec) for spec in postprocessors],
-            callbacks=[ComponentSpec(class_path=_RESET_CALLBACK, init_args={})],
-        ),
-        metadata=MetadataSpec(created_by="physicalai-gr00t-policy-plugin"),
-    )
-    manifest.save(package / "manifest.json")
-
-
 def _complete_ov_config(checkpoint: Path, config_dir: Path) -> None:
     """Add processor files that the Suite exporter only copies from the checkpoint root.
 
@@ -395,14 +320,3 @@ def _complete_ov_config(checkpoint: Path, config_dir: Path) -> None:
             if candidate.is_file():
                 shutil.copy2(candidate, target)
                 break
-
-
-def _slices(value: Mapping[str, Any]) -> dict[str, tuple[int, int]]:
-    slices: dict[str, tuple[int, int]] = {}
-    for key, bounds in value.items():
-        start, end = (bounds["start"], bounds["end"]) if isinstance(bounds, dict) else bounds
-        if not isinstance(start, int) or not isinstance(end, int) or not 0 <= start < end:
-            msg = f"Invalid slice for {key!r}: {bounds!r}."
-            raise ValueError(msg)
-        slices[str(key)] = (start, end)
-    return slices

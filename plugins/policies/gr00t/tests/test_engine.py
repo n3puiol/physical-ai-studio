@@ -129,12 +129,9 @@ def test_cli_delegates_to_run_cli_with_the_train_worker_handler(monkeypatch: pyt
     assert seen[0]["entrypoint"] == environments.WORKER_DIR
     assert seen[0]["handler"] == "gr00t_train_worker"
     assert seen[0]["interpreter"] is None
-    assert seen[0]["extra_env"] is None
 
-    monkeypatch.setenv("PHYSICALAI_WORKER_PROJECT", "/opt/gr00t")
     assert Gr00tEngine.cli(["--max-steps", "1"], interpreter="/opt/py") == 3
     assert seen[1]["interpreter"] == "/opt/py"
-    assert seen[1]["extra_env"] == {"PHYSICALAI_WORKER_PROJECT": "/opt/gr00t"}
 
 
 def test_openvino_export_runs_job_directly_and_packages_its_record(

@@ -36,9 +36,9 @@ include = [
 ]
 
 [tool.uv.sources]
-# shortcut: n3puiol/physicalai fork PR #10 (feat/isolate-plugin-defaults: IsolatedRuntimeAdapter and
-# ctx.run_subprocess(..., parse_line=...)); switch to openvinotoolkit/physicalai once Runtime lands.
-physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "84164f588b3afabffe7cfd0034c3d5fb48636e9b" }
+# shortcut: n3puiol/physicalai fork (feat/isolate-plugin-defaults: isolate Wave 1 helpers & LoadPlan);
+# move to an openvinotoolkit/physicalai rev before merging.
+physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "85f37a16eeb274ff6f779746b31b0d074b05a4bf" }
 # Keep the optional train extra on this checkout's Runtime source.
 physicalai-train = { path = "../../../library", editable = true }
 

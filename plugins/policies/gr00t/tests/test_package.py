@@ -86,7 +86,7 @@ def checkpoint(tmp_path: Path, dataset: Path) -> Path:
 
 
 def test_io_spec_derives_cameras_and_slices_from_modality(dataset: Path) -> None:
-    spec = IoSpec.from_modality(dataset / "meta" / "modality.json")
+    spec = IoSpec.from_modality_json(dataset / "meta" / "modality.json")
     assert spec.cameras == {"image": "image", "wrist_image": "wrist_image"}
     assert spec.state["gripper"] == (6, 8)
     assert spec.action["gripper"] == (6, 7)
@@ -100,7 +100,7 @@ def test_io_spec_rejects_invalid_slices() -> None:
 
 
 def test_native_package_copies_only_allowlisted_model_files(checkpoint: Path, dataset: Path, tmp_path: Path) -> None:
-    spec = IoSpec.from_modality(dataset / "meta" / "modality.json")
+    spec = IoSpec.from_modality_json(dataset / "meta" / "modality.json")
     output = package.write_native_package(
         checkpoint,
         tmp_path / "native",
@@ -134,7 +134,7 @@ def test_packages_declare_runtime_postprocessors_for_the_gripper_and_chunk(
     output = package.write_native_package(
         checkpoint,
         tmp_path / "native",
-        io=IoSpec.from_modality(dataset / "meta" / "modality.json"),
+        io=IoSpec.from_modality_json(dataset / "meta" / "modality.json"),
         run_info=package.read_run_info(checkpoint),
         environment=NATIVE,
         n_action_steps=8,
@@ -194,7 +194,7 @@ def test_invalid_runtime_options_are_rejected_before_packaging(
     action: dict[str, tuple[int, int]],
     message: str,
 ) -> None:
-    io = IoSpec.from_modality(dataset / "meta" / "modality.json")
+    io = IoSpec.from_modality_json(dataset / "meta" / "modality.json")
     io = dataclasses.replace(io, action={**io.action, **action})
     with pytest.raises(ValueError, match=message):
         package.write_native_package(
@@ -235,7 +235,7 @@ def test_openvino_package_records_export_and_completes_processor_config(
         export,
         tmp_path / "openvino",
         checkpoint=checkpoint,
-        io=IoSpec.from_modality(dataset / "meta" / "modality.json"),
+        io=IoSpec.from_modality_json(dataset / "meta" / "modality.json"),
         run_info=package.read_run_info(checkpoint),
         environment=OPENVINO,
     )
@@ -263,7 +263,7 @@ def test_upstream_released_checkpoints_keep_root_processor_files(
     output = package.write_native_package(
         checkpoint,
         tmp_path / "native",
-        io=IoSpec.from_modality(dataset / "meta" / "modality.json"),
+        io=IoSpec.from_modality_json(dataset / "meta" / "modality.json"),
         run_info={"embodiment_tag": "LIBERO_PANDA"},
         environment=NATIVE,
     )
@@ -275,7 +275,7 @@ def test_descriptors_without_an_environment_are_rejected(checkpoint: Path, datas
     output = package.write_native_package(
         checkpoint,
         tmp_path / "native",
-        io=IoSpec.from_modality(dataset / "meta" / "modality.json"),
+        io=IoSpec.from_modality_json(dataset / "meta" / "modality.json"),
         run_info=package.read_run_info(checkpoint),
         environment=NATIVE,
     )
@@ -293,7 +293,7 @@ def test_existing_outputs_are_not_overwritten(checkpoint: Path, dataset: Path, t
         package.write_native_package(
             checkpoint,
             tmp_path / "taken",
-            io=IoSpec.from_modality(dataset / "meta" / "modality.json"),
+            io=IoSpec.from_modality_json(dataset / "meta" / "modality.json"),
             run_info={},
             environment=NATIVE,
         )
@@ -305,7 +305,7 @@ def test_symlinked_checkpoint_files_are_rejected(checkpoint: Path, dataset: Path
         package.write_native_package(
             checkpoint,
             tmp_path / "native",
-            io=IoSpec.from_modality(dataset / "meta" / "modality.json"),
+            io=IoSpec.from_modality_json(dataset / "meta" / "modality.json"),
             run_info={},
             environment=NATIVE,
         )

@@ -12,14 +12,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from collections.abc import Mapping
 from importlib import resources  # nosemgrep  # Python 3.10+ only.
-from pathlib import Path
 from typing import Any
 
-from physicalai.inference.adapters.isolated import environment_record, require_environment
-from physicalai.isolate import Environment, GitProject, PatchFile, PublishedPatches, SyncProfile
+from physicalai.isolate import (
+    Environment,
+    GitProject,
+    PatchFile,
+    PublishedPatches,
+    SyncProfile,
+    environment_record,
+    require_environment,
+)
 
 from .package import BACKEND as FRAMEWORK
 from .package import FORMAT_NATIVE, FORMAT_OPENVINO
@@ -112,11 +117,7 @@ def provenance(env: Environment) -> dict[str, Any]:
     Returns:
         Environment name, canonical isolate key, framework, and source provenance.
     """
-    return {
-        **environment_record(env),
-        "framework": env.owner or FRAMEWORK,
-        "source": env.source.provenance(),
-    }
+    return environment_record(env, include_source=True)
 
 
 def match_package_environment(record: Mapping[str, Any]) -> Environment:
@@ -147,34 +148,6 @@ def match_package_environment(record: Mapping[str, Any]) -> Environment:
             "install the plugin version that produced it."
         )
         raise ValueError(msg) from exc
-
-
-def resolve_project(
-    interpreter: str | Path | None,
-    project: str | Path | None = None,
-) -> Path | None:
-    """Resolve the Isaac-GR00T checkout for a user-managed interpreter.
-
-    Managed environments supply their own checkout through ``physicalai.isolate``
-    and return ``None``.
-
-    Args:
-        interpreter: User-managed worker interpreter, or ``None`` for a managed environment.
-        project: Checkout used by *interpreter*; defaults to ``$PHYSICALAI_WORKER_PROJECT``.
-
-    Returns:
-        The expanded checkout path for *interpreter*, or ``None`` when *interpreter* is ``None``.
-
-    Raises:
-        ValueError: If *interpreter* is set without *project* or ``$PHYSICALAI_WORKER_PROJECT``.
-    """
-    if interpreter is None:
-        return None
-    checkout = project if project is not None else os.environ.get(PROJECT_ENV)
-    if not checkout:
-        msg = f"Pass project= or set {PROJECT_ENV} to the Isaac-GR00T checkout used by {interpreter}."
-        raise ValueError(msg)
-    return Path(checkout).expanduser()
 
 
 def _legacy_key(env: Environment) -> str:

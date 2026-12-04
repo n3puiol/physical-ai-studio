@@ -133,18 +133,6 @@ def test_match_package_environment_rejects_mismatched_or_malformed_records(bad_r
         environments.match_package_environment(bad_record)
 
 
-def test_resolve_project_handles_managed_and_user_interpreters(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert environments.resolve_project(None) is None
-
-    monkeypatch.setenv("PHYSICALAI_WORKER_PROJECT", "/opt/gr00t")
-    assert environments.resolve_project("/opt/py") == Path("/opt/gr00t")
-    assert environments.resolve_project("/opt/py", "/explicit/gr00t") == Path("/explicit/gr00t")
-
-    monkeypatch.delenv("PHYSICALAI_WORKER_PROJECT")
-    with pytest.raises(ValueError, match="Isaac-GR00T checkout"):
-        environments.resolve_project("/opt/py")
-
-
 def test_runtime_environment_modules_import_without_physicalai_engine() -> None:
     package_source = Path(__file__).parents[1] / "src"
     code = f"""
