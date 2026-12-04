@@ -18,10 +18,8 @@ installed plugin and its pinned worker environments.
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import shutil
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -39,7 +37,6 @@ FORMAT_NATIVE = "native"
 FORMAT_OPENVINO = "openvino"
 _FORMAT_VERSION = 1
 _RESET_CALLBACK = "physicalai_gr00t_policy_plugin.runtime.Gr00tResetCallback"
-_BINARY_GRIPPER = "physicalai_gr00t_policy_plugin.postprocessors.BinaryGripperPostprocessor"
 _NATIVE_FILES = (
     "config.json",
     "model.safetensors.index.json",
@@ -186,7 +183,15 @@ def write_native_package(
     """
 
     def populate(artifact: Path) -> dict[str, Any]:
-        _copy_allowlisted(checkpoint, artifact / "model", _NATIVE_FILES)
+        from physicalai.engine import (  # ruff: ignore[import-outside-top-level]  # Training/packaging only.
+            copy_files,
+        )
+
+        model_dir = artifact / "model"
+        copy_files(checkpoint, model_dir, _NATIVE_FILES)
+        if not (model_dir / "config.json").is_file():
+            msg = f"No GR00T config.json found in checkpoint {checkpoint}."
+            raise FileNotFoundError(msg)
         return {"format": FORMAT_NATIVE, "model_dir": "model", "environment": dict(environment)}
 
     return _write_package(
@@ -195,6 +200,7 @@ def write_native_package(
         run_info=run_info,
         populate=populate,
         postprocessors=_postprocessors(io, n_action_steps, gripper),
+        sources=(checkpoint,),
     )
 
 
@@ -245,7 +251,14 @@ def write_openvino_package(
             },
         }
 
-    return _write_package(output, io=io, run_info=run_info, populate=populate, postprocessors=postprocessors)
+    return _write_package(
+        output,
+        io=io,
+        run_info=run_info,
+        populate=populate,
+        postprocessors=postprocessors,
+        sources=(checkpoint,),
+    )
 
 
 def load_descriptor(artifact: Path) -> dict[str, Any]:
@@ -287,14 +300,14 @@ def _write_package(
     run_info: Mapping[str, Any],
     populate: Callable[[Path], dict[str, Any]],
     postprocessors: list[dict[str, Any]],
+    sources: Iterable[Path] = (),
 ) -> Path:
+    from physicalai.engine import (  # ruff: ignore[import-outside-top-level]  # Training/packaging only.
+        staged_package,
+    )
+
     destination = Path(output).expanduser()
-    if destination.exists() or destination.is_symlink():
-        msg = f"Export directory already exists: {destination}"
-        raise FileExistsError(msg)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f".{destination.name}.", dir=destination.parent) as temporary:
-        staged = Path(temporary) / "package"
+    with staged_package(destination, sources=sources) as staged:
         artifact = staged / ARTIFACT_NAME
         artifact.mkdir(parents=True)
         details = populate(artifact)
@@ -310,7 +323,6 @@ def _write_package(
         }
         (artifact / DESCRIPTOR_NAME).write_text(json.dumps(descriptor, indent=2) + "\n", encoding="utf-8")
         _write_manifest(staged, postprocessors)
-        staged.rename(destination)
     return destination
 
 
@@ -318,7 +330,7 @@ def _postprocessors(io: IoSpec, n_action_steps: int | None, gripper: BinaryGripp
     """Describe the Runtime postprocessors for the export options, in manifest form.
 
     Returns:
-        ``class_path`` or ``type`` component descriptions, applied in order.
+        ``type`` component descriptions, applied in order.
 
     Raises:
         ValueError: If *n_action_steps* is not positive, or *gripper* names an action key that is
@@ -331,13 +343,11 @@ def _postprocessors(io: IoSpec, n_action_steps: int | None, gripper: BinaryGripp
             msg = f"Gripper key {gripper.key!r} is not a single action column of {sorted(io.action)}."
             raise ValueError(msg)
         specs.append({
-            "class_path": _BINARY_GRIPPER,
-            "init_args": {
-                "index": bounds[0],
-                "threshold": gripper.threshold,
-                "open_command": gripper.open_command,
-                "close_command": gripper.close_command,
-            },
+            "type": "binary_gripper",
+            "index": bounds[0],
+            "threshold": gripper.threshold,
+            "open_command": gripper.open_command,
+            "close_command": gripper.close_command,
         })
     if n_action_steps is not None:
         if n_action_steps < 1:
@@ -368,24 +378,6 @@ def _write_manifest(package: Path, postprocessors: list[dict[str, Any]]) -> None
         metadata=MetadataSpec(created_by="physicalai-gr00t-policy-plugin"),
     )
     manifest.save(package / "manifest.json")
-
-
-def _copy_allowlisted(source: Path, destination: Path, patterns: Iterable[str]) -> None:
-    root = source.resolve(strict=True)
-    for path in sorted(root.rglob("*")):
-        relative = path.relative_to(root).as_posix()
-        if not any(fnmatch.fnmatchcase(relative, pattern) for pattern in patterns):
-            continue
-        if path.is_symlink():
-            msg = f"Checkpoint file {relative} is a symbolic link; materialize the checkpoint first."
-            raise ValueError(msg)
-        if path.is_file():
-            target = destination / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target)
-    if not (destination / "config.json").is_file():
-        msg = f"No GR00T config.json found in checkpoint {source}."
-        raise FileNotFoundError(msg)
 
 
 def _complete_ov_config(checkpoint: Path, config_dir: Path) -> None:

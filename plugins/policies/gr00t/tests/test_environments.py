@@ -159,6 +159,8 @@ def guarded_import(name, *args, **kwargs):
     return original_import(name, *args, **kwargs)
 builtins.__import__ = guarded_import
 import physicalai_gr00t_policy_plugin.environments
+import physicalai_gr00t_policy_plugin.package
+import physicalai_gr00t_policy_plugin.postprocessors
 import physicalai_gr00t_policy_plugin.runtime
 assert not any(name == "physicalai.engine" or name.startswith("physicalai.engine.") for name in sys.modules)
 """

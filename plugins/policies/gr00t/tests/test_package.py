@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 from physicalai.inference.component_factory import instantiate_component
-from physicalai.inference.manifest import Manifest
+from physicalai.inference.manifest import ComponentSpec, Manifest
+from physicalai.inference.postprocessors import BinaryGripperPostprocessor
 from physicalai.inference.postprocessors.base import Postprocessor
 
 from physicalai_gr00t_policy_plugin import environments, package
+from physicalai_gr00t_policy_plugin import postprocessors as gr00t_postprocessors
 from physicalai_gr00t_policy_plugin.package import IoSpec
 
 NATIVE = environments.provenance(environments.NATIVE)
@@ -139,9 +141,26 @@ def test_packages_declare_runtime_postprocessors_for_the_gripper_and_chunk(
         gripper=package.LIBERO_GRIPPER,
     )
 
+    raw_manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert [spec["type"] for spec in raw_manifest["model"]["postprocessors"]] == [
+        "binary_gripper",
+        "action_chunk_trimmer",
+    ]
+    assert all("class_path" not in spec for spec in raw_manifest["model"]["postprocessors"])
+
     manifest = Manifest.load(output / "manifest.json")
     postprocessors = [instantiate_component(Postprocessor, spec) for spec in manifest.model.postprocessors]
     assert [type(stage).__name__ for stage in postprocessors] == ["BinaryGripperPostprocessor", "ActionChunkTrimmer"]
+    assert isinstance(postprocessors[0], BinaryGripperPostprocessor)
+    assert gr00t_postprocessors.BinaryGripperPostprocessor is BinaryGripperPostprocessor
+    legacy = instantiate_component(
+        Postprocessor,
+        ComponentSpec(
+            class_path="physicalai_gr00t_policy_plugin.postprocessors.BinaryGripperPostprocessor",
+            init_args={"index": 6, "threshold": 0.5, "open_command": -1.0, "close_command": 1.0},
+        ),
+    )
+    assert type(legacy) is BinaryGripperPostprocessor
     chunk = np.tile(np.arange(7, dtype=np.float32), (1, 16, 1))
     chunk[0, :3, 6] = [0.9, 0.1, 0.5]  # Open, closed, and undecided predictions (RLDS: 1 = open).
     outputs = {"action": chunk.copy()}

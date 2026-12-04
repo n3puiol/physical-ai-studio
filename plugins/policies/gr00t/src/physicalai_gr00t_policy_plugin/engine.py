@@ -333,14 +333,7 @@ def _record_environment(checkpoint: Path, env: Environment) -> None:
 
 
 def _checkpoint(source: Run | str | Path) -> Path:
-    if isinstance(source, Run):
-        if source.framework != FRAMEWORK or source.checkpoint is None:
-            msg = "Export needs a GR00T run with a native checkpoint."
-            raise ValueError(msg)
-        path = source.checkpoint
-    else:
-        path = Path(source)
-    checkpoint = Path(path).expanduser().resolve(strict=True)
+    checkpoint = Gr00tEngine.checkpoint_path(source)
     if not (checkpoint / "config.json").is_file():
         msg = f"No GR00T checkpoint (config.json) in {checkpoint}."
         raise FileNotFoundError(msg)

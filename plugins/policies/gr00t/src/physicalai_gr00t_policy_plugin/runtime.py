@@ -16,7 +16,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from collections.abc import Mapping, Sequence
 from importlib import resources  # nosemgrep  # Python 3.10+ only.
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -24,20 +23,19 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import numpy as np
 from physicalai.inference.adapters.isolated import IsolatedRuntimeAdapter, ResetCallback
 from physicalai.inference.adapters.registry import adapter_registry
+from physicalai.inference.utils.observation import extract_images, extract_task, to_hwc_uint8
 
 from . import environments
 from .package import ARTIFACT_SUFFIX, BACKEND, FORMAT_OPENVINO, IoSpec, load_descriptor
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from importlib.resources.abc import Traversable  # nosemgrep  # Python 3.10+ only.
 
     from physicalai.isolate import Environment
 
 logger = logging.getLogger(__name__)
 
-_CHANNELS = {1, 3, 4}
-_IMAGE_RANK = 3
-_BATCHED_IMAGE_RANK = 4
 _CACHE_ENV = "PHYSICALAI_GR00T_CACHE"
 
 
@@ -232,13 +230,14 @@ def to_gr00t_observation(inputs: Mapping[str, Any], io: IoSpec) -> dict[str, Any
         KeyError: If a mapped camera, the state, or the task is missing.
         ValueError: If the state vector is shorter than the mapping requires.
     """
-    images = _images(inputs, io)
+    default_camera = next(iter(io.cameras.values())) if len(io.cameras) == 1 else None
+    images = extract_images(inputs, default_camera=default_camera)
     video = {}
     for key, camera in io.cameras.items():
         if camera not in images:
             msg = f"Observation is missing camera {camera!r} for GR00T video key {key!r}."
             raise KeyError(msg)
-        video[key] = _hwc_uint8(np.asarray(images[camera]))[np.newaxis]
+        video[key] = to_hwc_uint8(images[camera])[np.newaxis]
     raw_state = inputs.get("state", inputs.get("observation.state"))
     if raw_state is None:
         msg = "Observation is missing 'state'."
@@ -248,7 +247,7 @@ def to_gr00t_observation(inputs: Mapping[str, Any], io: IoSpec) -> dict[str, Any
         msg = f"State has {vector.size} values; the GR00T mapping needs {io.state_dim}."
         raise ValueError(msg)
     state = {key: vector[start:end][np.newaxis].copy() for key, (start, end) in io.state.items()}
-    return {"video": video, "state": state, "task": _task(inputs)}
+    return {"video": video, "state": state, "task": extract_task(inputs)}
 
 
 def flatten_actions(actions: Mapping[str, np.ndarray], io: IoSpec) -> np.ndarray:
@@ -279,48 +278,6 @@ def flatten_actions(actions: Mapping[str, np.ndarray], io: IoSpec) -> np.ndarray
         msg = "The GR00T action mapping is empty."
         raise ValueError(msg)
     return chunk[np.newaxis]
-
-
-def _images(inputs: Mapping[str, Any], io: IoSpec) -> dict[str, Any]:
-    images: dict[str, Any] = {}
-    nested = inputs.get("images")
-    if isinstance(nested, Mapping):
-        images.update({str(name): value for name, value in nested.items()})
-    elif nested is not None and len(io.cameras) == 1:
-        images[next(iter(io.cameras.values()))] = nested
-    for key, value in inputs.items():
-        for prefix in ("observation.images.", "images."):
-            if key.startswith(prefix):
-                images[key.removeprefix(prefix)] = value
-    return images
-
-
-def _hwc_uint8(image: np.ndarray) -> np.ndarray:
-    if image.ndim == _BATCHED_IMAGE_RANK and image.shape[0] == 1:
-        image = image[0]
-    if image.ndim != _IMAGE_RANK:
-        msg = f"Expected an image with three dimensions, got shape {image.shape}."
-        raise ValueError(msg)
-    if image.shape[0] in _CHANNELS and image.shape[-1] not in _CHANNELS:
-        image = np.transpose(image, (1, 2, 0))
-    if image.dtype != np.uint8:
-        scale = 255.0 if float(np.nanmax(image)) <= 1.0 else 1.0
-        image = np.clip(np.rint(image.astype(np.float32) * scale), 0, 255).astype(np.uint8)
-    if image.shape[-1] == 1:
-        image = np.repeat(image, 3, axis=-1)
-    return np.ascontiguousarray(image[..., :3])
-
-
-def _task(inputs: Mapping[str, Any]) -> str:
-    task = inputs.get("task")
-    if isinstance(task, np.ndarray):
-        task = task.tolist()
-    if isinstance(task, Sequence) and not isinstance(task, str) and len(task) == 1:
-        task = task[0]
-    if not isinstance(task, str):
-        msg = "Observation needs a 'task' instruction string for GR00T."
-        raise KeyError(msg)
-    return task
 
 
 def _check_modalities(io: IoSpec, info: Mapping[str, Any]) -> None:
