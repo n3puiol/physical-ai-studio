@@ -30,6 +30,7 @@ from physicalai.engine import (
     supported_versions,
 )
 
+from ._schema import dataclass_json_schema
 from .policy_support import SUPPORTED_POLICY_TYPES, require_supported_policy
 
 if TYPE_CHECKING:
@@ -178,11 +179,16 @@ class LeRobotEngine(TrainingEngine):
             return super().cli(argv, interpreter=interpreter)
         if any(argument.startswith("--reward_model.") for argument in argv):
             raise ValueError(_REWARD_MODEL_UNSUPPORTED)
-        policy_type = _policy_type_from_cli(argv)
+        options = _cli_options(argv)
+        policy_type = _resolve_policy_type(
+            policy_path=options.get("--policy.path"),
+            policy_type=options.get("--policy.type"),
+            config_path=options.get("--config_path"),
+        )
         if policy_type is not None or not _asks_for_help(argv):
             require_supported_policy(policy_type)
         env = cls.environment_for_policy(policy_type)
-        _, accelerator = _resolve_worker_device(_device_from_cli(argv), allowed=env.accelerators)
+        _, accelerator = _resolve_worker_device(_device_from_cli(options), allowed=env.accelerators)
         # The host only reads the command line to choose an environment. The worker script checks
         # what LeRobot resolves (a config file's `policy.path`, repeated flags, a Hub revision)
         # before training.
@@ -221,7 +227,12 @@ class LeRobotEngine(TrainingEngine):
             for name, value in flattened.items()
         ):
             raise ValueError(_REWARD_MODEL_UNSUPPORTED)
-        env = cls.environment_for_policy(require_supported_policy(_settings_policy_type(flattened)))
+        policy_type = _resolve_policy_type(
+            policy_path=flattened.get("policy.path"),
+            policy_type=flattened.get("policy.type"),
+            config_path=flattened.get("config_path"),
+        )
+        env = cls.environment_for_policy(require_supported_policy(policy_type))
         settings_device = _settings_device(flattened)
         requested_device = (
             settings_device if device.strip().lower() == "auto" and settings_device is not None else device
@@ -300,44 +311,9 @@ class LeRobotEngine(TrainingEngine):
         from lerobot.configs.train import TrainPipelineConfig  # ruff: ignore[import-outside-top-level]
 
         policy_config = PreTrainedConfig.get_choice_class(policy)
-        schema = _dataclass_json_schema(TrainPipelineConfig)
-        schema["properties"]["policy"] = _dataclass_json_schema(policy_config)
+        schema = dataclass_json_schema(TrainPipelineConfig)
+        schema["properties"]["policy"] = dataclass_json_schema(policy_config)
         return schema
-
-
-def _dataclass_json_schema(config_type: type) -> dict[str, Any]:
-    """Return the JSON schema of a native LeRobot config dataclass.
-
-    LeRobot configs have ``torch.dtype`` fields (``policy.dtype`` and the FSDP mixed-precision
-    dtypes), which pydantic cannot describe. The CLI takes them as dtype names such as
-    ``bfloat16``, so the schema describes them as strings. Arbitrary types are allowed only while
-    this schema is built: the config is set on the class and removed again, and nested
-    dataclasses inherit it.
-
-    Returns:
-        The JSON schema of *config_type*.
-    """
-    import torch  # ruff: ignore[import-outside-top-level]  # Already loaded by LeRobot's config modules.
-    from pydantic import ConfigDict, TypeAdapter  # ruff: ignore[import-outside-top-level]
-    from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue  # ruff: ignore[import-outside-top-level]
-    from pydantic_core import core_schema  # ruff: ignore[import-outside-top-level]
-
-    class _NativeConfigSchema(GenerateJsonSchema):
-        def is_instance_schema(self, schema: core_schema.IsInstanceSchema) -> JsonSchemaValue:
-            if schema.get("cls") is torch.dtype:
-                return {"type": "string", "description": "Torch dtype name, for example `bfloat16`."}
-            return super().is_instance_schema(schema)
-
-    had_config = "__pydantic_config__" in vars(config_type)
-    previous = vars(config_type).get("__pydantic_config__")
-    config_type.__pydantic_config__ = ConfigDict(arbitrary_types_allowed=True)  # type: ignore[attr-defined]
-    try:
-        return TypeAdapter(config_type).json_schema(schema_generator=_NativeConfigSchema)
-    finally:
-        if had_config:
-            config_type.__pydantic_config__ = previous  # type: ignore[attr-defined]
-        else:
-            delattr(config_type, "__pydantic_config__")
 
 
 def settings_to_flags(settings: Mapping[str, Any]) -> list[str]:
@@ -385,7 +361,7 @@ def _native_value(value: object) -> str:
 def _resolve_worker_device(device: object, *, allowed: tuple[str, ...]) -> tuple[str, str]:
     if not isinstance(device, str) or not device.strip() or device.strip().lower() == "auto":
         accelerator = resolve_accelerator("auto", allowed=allowed)
-        return _device_for_accelerator(accelerator), accelerator
+        return accelerator, accelerator
 
     accelerator = _accelerator_for_device(device)
     selected = resolve_accelerator(accelerator, allowed=allowed)
@@ -402,10 +378,6 @@ def _accelerator_for_device(device: str) -> str:
         return "cuda"
     msg = f"Unsupported LeRobot device {device!r}; choose cpu, cuda, xpu, or auto."
     raise ValueError(msg)
-
-
-def _device_for_accelerator(accelerator: str) -> str:
-    return accelerator
 
 
 def _settings_device(flattened: Mapping[str, object]) -> str | None:
@@ -442,59 +414,60 @@ def _asks_for_help(arguments: Sequence[str]) -> bool:
     return any(argument in {"-h", "--help"} for argument in arguments)
 
 
-def _device_from_cli(arguments: Sequence[str]) -> str | None:
-    options = _cli_options(arguments)
+def _device_from_cli(options: Mapping[str, str]) -> str | None:
     configured_device = options.get("--policy.device")
     if configured_device is not None:
         return configured_device
-    return _device_from_config(options.get("--policy.path"), policy_config=True) or _device_from_config(
+    return _read_config_field(
+        options.get("--policy.path"),
+        "device",
+        policy_config=True,
+        fallback_top_level=True,
+    ) or _read_config_field(
         options.get("--config_path"),
+        "device",
+        fallback_top_level=True,
     )
 
 
-def _policy_type_from_cli(arguments: Sequence[str]) -> str | None:
-    """Find the native policy type a ``lerobot-train`` command line will train.
+def _resolve_policy_type(
+    *,
+    policy_path: object,
+    policy_type: object,
+    config_path: object,
+) -> str | None:
+    """Resolve the native policy type with LeRobot's CLI precedence.
 
     Precedence follows LeRobot's ``TrainPipelineConfig._resolve_pretrained_from_cli()``:
-    ``--policy.path`` (local or on the Hugging Face Hub) overwrites ``self.policy`` from its
-    ``config.json``, then ``--policy.type``, then ``--config_path``.
+    ``policy.path`` (local or on the Hugging Face Hub) overwrites ``self.policy`` from its
+    ``config.json``, then ``policy.type``, then ``config_path``.
 
     Returns:
-        The policy type, or ``None`` when the command line does not determine it.
+        The policy type, or ``None`` when the inputs do not determine it.
     """
-    options = _cli_options(arguments)
-    policy_path = options.get("--policy.path")
-    if policy_path:
-        return _policy_type_from_config(policy_path, policy_config=True) or _hub_policy_type(policy_path)
-    policy_type = options.get("--policy.type")
-    if policy_type:
-        return policy_type
-    return _policy_type_from_config(options.get("--config_path"))
-
-
-def _settings_policy_type(flattened: Mapping[str, object]) -> str | None:
-    """Find the policy type in flattened settings, with the same precedence as the native CLI.
-
-    Returns:
-        The policy type, or ``None`` when the settings do not determine it.
-    """
-    path = flattened.get("policy.path")
-    if isinstance(path, str) and path.strip():
-        return _policy_type_from_config(path, policy_config=True) or _hub_policy_type(path)
-    policy_type = flattened.get("policy.type")
+    if isinstance(policy_path, str) and policy_path.strip():
+        return _read_config_field(policy_path, "type", policy_config=True) or _hub_policy_type(policy_path)
     if isinstance(policy_type, str) and policy_type.strip():
         return policy_type.strip()
-    config_path = flattened.get("config_path")
-    return _policy_type_from_config(config_path) if isinstance(config_path, str) and config_path.strip() else None
+    if isinstance(config_path, str) and config_path.strip():
+        return _read_config_field(config_path, "type")
+    return None
 
 
-def _policy_type_from_config(config_path: str | None, *, policy_config: bool = False) -> str | None:
-    """Read the policy type from a local policy ``config.json`` or a training config.
+def _read_config_field(
+    config_path: str | None,
+    field: str,
+    *,
+    policy_config: bool = False,
+    fallback_top_level: bool = False,
+) -> str | None:
+    """Read a non-empty string field from a local policy ``config.json`` or a training config.
 
     Returns:
-        The policy type, or ``None`` when *config_path* is not a readable local config.
+        The stripped field value, or ``None`` when *config_path* is not a readable local config
+        or does not define *field*.
     """
-    if config_path is None:
+    if config_path is None or not config_path.strip():
         return None
     path = Path(config_path).expanduser()
     if path.is_dir():
@@ -509,9 +482,15 @@ def _policy_type_from_config(config_path: str | None, *, policy_config: bool = F
         if not isinstance(data, Mapping):
             continue
         policy = data.get("policy")
-        policy_type = policy.get("type") if isinstance(policy, Mapping) else data.get("type")
-        if isinstance(policy_type, str) and policy_type.strip():
-            return policy_type.strip()
+        if isinstance(policy, Mapping):
+            value = policy.get(field)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+            if not fallback_top_level:
+                continue
+        value = data.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
     return None
 
 
@@ -535,34 +514,7 @@ def _hub_policy_type(repo_id: str) -> str | None:
             exc,
         )
         return None
-    return _policy_type_from_config(config_file, policy_config=True)
-
-
-def _device_from_config(config_path: str | None, *, policy_config: bool = False) -> str | None:
-    if config_path is None:
-        return None
-    path = Path(config_path).expanduser()
-    if path.is_dir():
-        names = ("config.json", "train_config.json") if policy_config else ("train_config.json", "config.json")
-        candidates = tuple(path / name for name in names)
-    elif path.is_file():
-        candidates = (path,)
-    else:
-        return None
-
-    for candidate in candidates:
-        data = _load_native_config(candidate)
-        if not isinstance(data, Mapping):
-            continue
-        policy = data.get("policy")
-        if isinstance(policy, Mapping):
-            device = policy.get("device")
-            if isinstance(device, str) and device.strip():
-                return device
-        device = data.get("device")
-        if isinstance(device, str) and device.strip():
-            return device
-    return None
+    return _read_config_field(config_file, "type", policy_config=True)
 
 
 def _load_native_config(path: Path) -> object:
@@ -572,7 +524,7 @@ def _load_native_config(path: Path) -> object:
         return None
     if path.suffix.lower() in {".yaml", ".yml"}:
         try:
-            import yaml  # noqa: PLC0415  # LeRobot accepts YAML native configs.
+            import yaml  # ruff: ignore[import-outside-top-level]  # LeRobot accepts YAML native configs.
         except ImportError:
             return None
         try:
