@@ -3551,8 +3551,8 @@ wheels = [
 
 [[package]]
 name = "physicalai"
-version = "0.4.1.dev52+g85f37a1"
-source = { git = "https://github.com/n3puiol/physicalai.git?rev=85f37a16eeb274ff6f779746b31b0d074b05a4bf#85f37a16eeb274ff6f779746b31b0d074b05a4bf" }
+version = "0.4.1.dev53+g42afee3"
+source = { git = "https://github.com/n3puiol/physicalai.git?rev=42afee34a76551e7a0b4b07bce8733568f0b8283#42afee34a76551e7a0b4b07bce8733568f0b8283" }
 dependencies = [
     { name = "huggingface-hub" },
     { name = "jsonargparse", extra = ["shtab", "signatures"] },
@@ -3590,7 +3590,7 @@ train = [
 [package.metadata]
 requires-dist = [
     { name = "numpy", specifier = ">=1.26" },
-    { name = "physicalai", git = "https://github.com/n3puiol/physicalai.git?rev=85f37a16eeb274ff6f779746b31b0d074b05a4bf" },
+    { name = "physicalai", git = "https://github.com/n3puiol/physicalai.git?rev=42afee34a76551e7a0b4b07bce8733568f0b8283" },
     { name = "physicalai-train", marker = "extra == 'train'", editable = "." },
     { name = "pytest", marker = "extra == 'tests'", specifier = ">=9.0.3" },
     { name = "uv", specifier = ">=0.13.4,<0.14" },
@@ -3618,7 +3618,7 @@ requires-dist = [
     { name = "diffusers", specifier = ">=0.38.0" },
     { name = "lerobot", extras = ["dataset"], specifier = ">=0.7,<0.8" },
     { name = "lerobot", extras = ["training"], marker = "extra == 'train'" },
-    { name = "physicalai", git = "https://github.com/n3puiol/physicalai.git?rev=85f37a16eeb274ff6f779746b31b0d074b05a4bf" },
+    { name = "physicalai", git = "https://github.com/n3puiol/physicalai.git?rev=42afee34a76551e7a0b4b07bce8733568f0b8283" },
     { name = "physicalai-train", marker = "extra == 'train'", editable = "." },
     { name = "pytest", marker = "extra == 'tests'", specifier = ">=9.0.3" },
 ]
@@ -3817,7 +3817,7 @@ requires-dist = [
     { name = "peft", marker = "extra == 'cosmos3'", specifier = ">=0.13.0,<1.0.0" },
     { name = "peft", marker = "extra == 'molmoact2'", specifier = ">=0.13.0,<1.0.0" },
     { name = "peft", marker = "extra == 'rldx1'", specifier = ">=0.13.0,<1.0.0" },
-    { name = "physicalai", git = "https://github.com/n3puiol/physicalai.git?rev=85f37a16eeb274ff6f779746b31b0d074b05a4bf" },
+    { name = "physicalai", git = "https://github.com/n3puiol/physicalai.git?rev=42afee34a76551e7a0b4b07bce8733568f0b8283" },
     { name = "physicalai-gr00t-policy-plugin", extras = ["train"], marker = "extra == 'gr00t'", editable = "../plugins/policies/gr00t" },
     { name = "physicalai-lerobot-policy-plugin", extras = ["train"], marker = "extra == 'lerobot'", editable = "../plugins/policies/lerobot" },
     { name = "physicalai-train", extras = ["cosmos3"], marker = "extra == 'policies'" },

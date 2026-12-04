@@ -89,6 +89,7 @@ def run_job(
     project: str | Path | None = None,
     expected_version: str | Version | None = None,
     extra_env: Mapping[str, str] | None = None,
+    support_paths: Sequence[str | os.PathLike[str] | Traversable] = (),
 ) -> Any:  # ruff: ignore[any-type]  # Worker jobs return framework-defined structured values.
     """Run one handler method inside *env* through ``physicalai.isolate.Worker``.
 
@@ -128,6 +129,7 @@ def run_job(
         expected_version=required,
         supported_versions=version_check,
         env=variables,
+        support_paths=support_paths,
         capture_stderr=True,
         log_label=f"{framework} worker",
     ) as worker:
@@ -160,6 +162,7 @@ def run_worker(
     project: str | Path | None = None,
     expected_version: str | Version | None = None,
     extra_env: Mapping[str, str] | None = None,
+    support_paths: Sequence[str | os.PathLike[str] | Traversable] = (),
 ) -> Run:
     """Run a training worker method inside *env* and wrap its result into a :class:`Run`.
 
@@ -179,6 +182,7 @@ def run_worker(
         project=project,
         expected_version=expected_version,
         extra_env=extra_env,
+        support_paths=support_paths,
     )
     framework = env.owner or env.name or "engine"
     if not isinstance(result, dict):
@@ -268,6 +272,7 @@ def run_cli(
     interpreter: str | Path | None = None,
     project: str | Path | None = None,
     extra_env: Mapping[str, str] | None = None,
+    support_paths: Sequence[str | os.PathLike[str] | Traversable] = (),
 ) -> int:
     """Run a native command or worker handler with inherited terminal streams.
 
@@ -282,7 +287,15 @@ def run_cli(
     if entrypoint is None:
         return isolate.run_command(target, command, env=variables)
     call_kwargs = dict(kwargs) if kwargs is not None else {"argv": list(command)}
-    return isolate.run_handler(target, entrypoint, method, handler=handler, kwargs=call_kwargs, env=variables)
+    return isolate.run_handler(
+        target,
+        entrypoint,
+        method,
+        handler=handler,
+        kwargs=call_kwargs,
+        env=variables,
+        support_paths=support_paths,
+    )
 
 
 def visible_devices(device: str) -> dict[str, str]:
