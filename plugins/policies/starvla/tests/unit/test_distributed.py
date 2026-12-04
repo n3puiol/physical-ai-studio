@@ -13,14 +13,13 @@ import time
 from pathlib import Path
 
 import pytest
-
-from physicalai_starvla_policy_plugin._worker import starvla_distributed as distributed
+from physicalai.engine._worker_kit import distributed
 
 # A stand-in for torchrun: writes rank 0's events (one of them in two pieces) and checks its inputs.
 RANKS = """
 import json, os, sys, time
 from pathlib import Path
-directory = Path(os.environ["PHYSICALAI_STARVLA_DISTRIBUTED_DIR"])
+directory = Path(os.environ["PHYSICALAI_DISTRIBUTED_DIR"])
 assert "PHYSICALAI_WORKER_PROTOCOL_FD" not in os.environ
 assert sys.stdin.read() == ""
 with (directory / "events.jsonl").open("a") as events:
@@ -127,7 +126,7 @@ time.sleep(60)
 RANK = """
 import sys, time
 sys.path.insert(0, {worker!r})
-from starvla_distributed import die_with_parent
+from distributed import die_with_parent
 die_with_parent()
 time.sleep(60)
 """

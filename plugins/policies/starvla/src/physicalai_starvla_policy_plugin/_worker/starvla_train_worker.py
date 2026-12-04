@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 # Isolated workers run without their folder on sys.path; the sibling modules live there.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from starvla_distributed import (
+from distributed import (
     DISTRIBUTED_DIR_VARIABLE,
     die_with_parent,
     leave_process_group,
@@ -104,8 +104,8 @@ def train(ctx: Any, argv: list[str] | None = None) -> dict[str, str | None]:  # 
     """Run the native trainer, preserving its normalization and checkpoint format.
 
     With ``--all_devices`` this worker supervises one data-parallel ``torchrun`` rank per visible
-    GPU; each rank runs this module directly as ``__main__``, communicating through
-    ``starvla_distributed``.
+    GPU; each rank runs this module directly as ``__main__``, communicating through the staged
+    ``distributed`` worker kit.
 
     Returns:
         Mapping with ``output_dir`` and ``checkpoint`` string paths.
@@ -184,7 +184,13 @@ def _train_on_all_gpus(arguments: list[str], ctx: Any) -> None:  # ruff: ignore[
         if event.get("type") == "progress":
             ctx.progress(int(event["step"]), event.get("total"), event.get("metrics"))
 
-    if supervise(command, send=relay, cancelled=ctx.cancelled):
+    if supervise(
+        command,
+        send=relay,
+        cancelled=ctx.cancelled,
+        support_paths=getattr(ctx, "support_paths", ()),
+        worker_dir=Path(__file__).resolve().parent,
+    ):
         ctx.raise_if_cancelled()
         raise ctx.CancelledError
 

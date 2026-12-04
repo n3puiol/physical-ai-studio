@@ -12,7 +12,17 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from physicalai.engine import Enablement, Environment, Run, TrainingEngine, run_cli, run_worker, visible_devices
+from physicalai.engine import (
+    ENGINE_WORKER_KIT,
+    Enablement,
+    Environment,
+    Run,
+    TrainingEngine,
+    run_cli,
+    run_worker,
+    visible_devices,
+)
+from physicalai.inference.adapters.isolated import RUNTIME_WORKER_KIT
 
 from . import environments
 from ._worker.starvla_worker_common import BACKBONE_VARIABLE
@@ -29,6 +39,7 @@ if TYPE_CHECKING:
 FRAMEWORK_VARIABLE = "PHYSICALAI_STARVLA_FRAMEWORK"
 # Devices that leave the worker every GPU the caller exposes.
 _ALL_VISIBLE_DEVICES = frozenset({"auto", "cuda", "gpu"})
+_TRAIN_SUPPORT = (RUNTIME_WORKER_KIT, ENGINE_WORKER_KIT)
 
 # StarVLA has no OpenVINO path; the plugin adds one, converting in its own locked environment,
 # which every framework with an OpenVINO export shares.
@@ -114,6 +125,7 @@ class StarVLAEngine(TrainingEngine):
             accelerator="cuda",
             interpreter=interpreter,
             extra_env=variables,
+            support_paths=_TRAIN_SUPPORT,
         )
 
     @classmethod
@@ -194,6 +206,7 @@ class StarVLAEngine(TrainingEngine):
             hooks=hooks,
             interpreter=interpreter,
             extra_env=variables,
+            support_paths=_TRAIN_SUPPORT,
         )
 
     @classmethod

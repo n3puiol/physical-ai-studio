@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar
 
-from physicalai.inference.adapters.isolated import IsolatedRuntimeAdapter, LoadPlan
+from physicalai.inference.adapters.isolated import RUNTIME_WORKER_KIT, IsolatedRuntimeAdapter, LoadPlan
 from physicalai.inference.adapters.registry import adapter_registry
 from physicalai.inference.callbacks.base import Callback
 
@@ -32,6 +32,7 @@ class StarVLARuntimeAdapter(IsolatedRuntimeAdapter):
 
     entrypoint: ClassVar[str | os.PathLike[str] | Traversable] = environments.WORKER_DIR
     handler: ClassVar[str | None] = "starvla_infer_worker:InferenceHandler"
+    support_paths: ClassVar[tuple[str | os.PathLike[str] | Traversable, ...]] = (RUNTIME_WORKER_KIT,)
     strict_unit_float: ClassVar[bool] = True
     strict_finite: ClassVar[bool] = True
 

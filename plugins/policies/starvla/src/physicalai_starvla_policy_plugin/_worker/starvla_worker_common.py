@@ -10,7 +10,6 @@ import importlib
 import inspect
 import json
 import math
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -227,7 +226,7 @@ def load_reviewed_class(
         )
         raise RuntimeError(msg)
     package, digest = REVIEWED_REMOTE_CODE[module_name]
-    if pretrained_model_name_or_path is not None:
+    if pretrained_model_name_or_path:
         local = Path(str(pretrained_model_name_or_path)) / f"{module_name}.py"
         if local.is_file() and hashlib.sha256(local.read_bytes()).hexdigest() != digest:
             msg = (
@@ -241,29 +240,12 @@ def load_reviewed_class(
 def restrict_remote_code() -> None:
     """Serve a model's own Python code only from the plugin's reviewed copies; refuse everything else.
 
-    Transformers loads ``trust_remote_code`` classes through ``get_class_from_dynamic_module``. Every
-    reference to it is replaced with ``load_reviewed_class``, including upstream's
-    ``trust_remote_code=True`` defaults, so no Python file from a model folder or the Hub runs.
+    Delegates to Runtime's staged ``runtime_kit.guard_remote_code`` with
+    :func:`load_reviewed_class` as the allowlist resolver.
     """
-    dynamic = importlib.import_module("transformers.dynamic_module_utils")  # nosemgrep  # Fixed module name.
-    original = dynamic.get_class_from_dynamic_module
-    for name in (
-        "configuration_auto",
-        "auto_factory",
-        "tokenization_auto",
-        "processing_auto",
-        "image_processing_auto",
-        "feature_extraction_auto",
-        "video_processing_auto",
-    ):
-        importlib.import_module(f"transformers.models.auto.{name}")  # nosemgrep  # Fixed Transformers module names.
-    for module in list(sys.modules.values()):
-        namespace = getattr(module, "__dict__", {})
-        if (
-            str(namespace.get("__name__", "")).startswith("transformers")
-            and namespace.get("get_class_from_dynamic_module") is original
-        ):
-            namespace["get_class_from_dynamic_module"] = load_reviewed_class
+    from runtime_kit import guard_remote_code
+
+    guard_remote_code(allow=load_reviewed_class)
 
 
 def restore_qwen3_vl_hidden_states() -> None:

@@ -7,10 +7,12 @@ import hashlib
 import importlib
 import shutil
 import sys
+from importlib import resources
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from physicalai.inference.adapters.isolated import RUNTIME_WORKER_KIT
 
 from physicalai_starvla_policy_plugin import environments
 from physicalai_starvla_policy_plugin._worker import starvla_worker_common as common
@@ -21,7 +23,9 @@ REMOTE_CODE = WORKER / "remote_code"
 
 @pytest.fixture
 def worker_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The workers import the vendored packages as ``remote_code``, from their own folder.
+    # The workers import the vendored packages as ``remote_code`` and staged ``runtime_kit``.
+    with resources.as_file(RUNTIME_WORKER_KIT) as runtime_kit_dir:
+        monkeypatch.syspath_prepend(str(runtime_kit_dir))
     monkeypatch.syspath_prepend(str(WORKER))
 
 
@@ -63,7 +67,7 @@ def test_reviewed_classes_come_from_the_vendored_copies(tmp_path: Path, *, copy:
 
 
 @pytest.mark.usefixtures("worker_path")
-def test_transformers_asks_the_reviewed_loader(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_transformers_asks_the_reviewed_loader(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     pytest.importorskip("transformers")
     dynamic = importlib.import_module("transformers.dynamic_module_utils")
     auto_factory = importlib.import_module("transformers.models.auto.auto_factory")
@@ -72,8 +76,11 @@ def test_transformers_asks_the_reviewed_loader(monkeypatch: pytest.MonkeyPatch) 
 
     common.restrict_remote_code()
 
-    assert auto_factory.get_class_from_dynamic_module is common.load_reviewed_class
-    assert dynamic.get_class_from_dynamic_module is common.load_reviewed_class
+    assert auto_factory.get_class_from_dynamic_module is dynamic.get_class_from_dynamic_module
+    with pytest.raises(RuntimeError, match=r"modeling_molmo2\.py\) has not been reviewed"):
+        auto_factory.get_class_from_dynamic_module("modeling_molmo2.Molmo2ForCausalLM", str(tmp_path))
+    with pytest.raises(RuntimeError, match=r"modeling_molmo2\.py\) has not been reviewed"):
+        dynamic.get_class_from_dynamic_module("modeling_molmo2.Molmo2ForCausalLM", str(tmp_path))
 
 
 def _fast_folder(root: Path) -> Path:

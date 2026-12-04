@@ -16,6 +16,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
+from physicalai.engine import ENGINE_WORKER_KIT
 from safetensors.torch import load_file, save_file
 from torch.utils.data import DataLoader
 
@@ -47,6 +48,7 @@ class _FakeContext:
 
 @pytest.fixture
 def train_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    monkeypatch.syspath_prepend(str(ENGINE_WORKER_KIT))
     monkeypatch.syspath_prepend(str(Path(str(environments.WORKER_DIR))))
     worker = importlib.import_module("starvla_train_worker")
     events: list[dict] = []
@@ -443,7 +445,7 @@ def _fake_ranks(train_worker: SimpleNamespace, commands: list, *, cancelled: boo
         A replacement for the worker's ``supervise``.
     """
 
-    def supervise(command: list[str], *, send: object, cancelled: object) -> bool:
+    def supervise(command: list[str], *, send: object, cancelled: object, **_kwargs: object) -> bool:
         del cancelled
         commands.append(command)
         send({"type": "progress", "step": 2, "total": 2, "metrics": {"loss": 0.1}})
@@ -515,7 +517,7 @@ def test_a_rank_trains_with_ddp_looking_for_unused_parameters(
     pytest.importorskip("accelerate")
     directory = tmp_path / "ranks"
     directory.mkdir()
-    monkeypatch.setenv("PHYSICALAI_STARVLA_DISTRIBUTED_DIR", str(directory))
+    monkeypatch.setenv(train_worker.worker.DISTRIBUTED_DIR_VARIABLE, str(directory))
     monkeypatch.setenv("RANK", "0")
     native = sys.modules["starVLA.training"].train_starvla
     native.accelerator = SimpleNamespace(ddp_handler=None)
@@ -551,7 +553,7 @@ def test_a_rank_stopped_by_a_cancellation_exits_cleanly(
     directory = tmp_path / "ranks"
     directory.mkdir()
     (directory / "cancel").touch()
-    monkeypatch.setenv("PHYSICALAI_STARVLA_DISTRIBUTED_DIR", str(directory))
+    monkeypatch.setenv(train_worker.worker.DISTRIBUTED_DIR_VARIABLE, str(directory))
     monkeypatch.setenv("RANK", "1")
     sys.modules["starVLA.training"].train_starvla.accelerator = SimpleNamespace(ddp_handler=None)
     monkeypatch.setattr(sys, "argv", ["starvla_train_worker.py", "--config_yaml", "unused.yaml"])
@@ -831,20 +833,26 @@ def test_mapping_check_follows_the_state_the_checkpoint_was_trained_on(train_wor
 
 
 @pytest.mark.parametrize(
-    "worker",
+    ("worker", "support_paths"),
     [
-        environments.WORKER_DIR / "starvla_train_worker.py",
-        environments.WORKER_DIR / "starvla_infer_worker.py",
-        environments.WORKER_DIR / "starvla_openvino_export.py",
+        (environments.WORKER_DIR / "starvla_train_worker.py", (str(ENGINE_WORKER_KIT),)),
+        (environments.WORKER_DIR / "starvla_infer_worker.py", ()),
+        (environments.WORKER_DIR / "starvla_openvino_export.py", ()),
     ],
-    ids=lambda path: Path(str(path)).stem,
+    ids=lambda item: Path(str(item)).stem if not isinstance(item, tuple) else "support",
 )
-def test_worker_finds_its_sibling_modules_without_its_folder_on_sys_path(worker: object, tmp_path: Path) -> None:
+def test_worker_finds_its_sibling_modules_without_its_folder_on_sys_path(
+    worker: object,
+    support_paths: tuple[str, ...],
+    tmp_path: Path,
+) -> None:
     """Isolated launches keep the worker's folder off ``sys.path``; its own imports must still resolve."""
     script = str(Path(str(worker)))
-    load = "import runpy, sys; runpy.run_path(sys.argv[1], run_name='worker_import_check')"
+    load = (
+        "import runpy, sys; sys.path.extend(sys.argv[2:]); runpy.run_path(sys.argv[1], run_name='worker_import_check')"
+    )
     result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  # No untrusted arguments.
-        [sys.executable, "-I", "-c", load, script],
+        [sys.executable, "-I", "-c", load, script, *support_paths],
         cwd=tmp_path,
         capture_output=True,
         text=True,
