@@ -57,6 +57,32 @@ def test_export_rejects_pretrained_model_symlink_escape(tmp_path: Path) -> None:
     assert not package_dir.exists()
 
 
+def test_export_accepts_in_tree_checkpoints_last_symlink_and_rejects_escape(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    checkpoint_dir = run_dir / "checkpoints" / "000010" / "pretrained_model"
+    _write_native_checkpoint(checkpoint_dir)
+    (run_dir / "checkpoints" / "last").symlink_to("000010", target_is_directory=True)
+
+    package_dir = tmp_path / "package"
+    exported = LeRobotEngine.export(run_dir, output_path=package_dir)
+    assert exported == package_dir.resolve()
+    assert (package_dir / "manifest.json").is_file()
+    assert (package_dir / "act.lerobot" / "pretrained_model" / "config.json").is_file()
+
+    # An escaping checkpoints/last symlink must still be rejected.
+    outside_ckpt = tmp_path / "outside_ckpt" / "pretrained_model"
+    _write_native_checkpoint(outside_ckpt)
+    escaping_run = tmp_path / "escaping_run"
+    (escaping_run / "checkpoints").mkdir(parents=True)
+    (escaping_run / "checkpoints" / "last").symlink_to(outside_ckpt.parent, target_is_directory=True)
+    escaped_package = tmp_path / "escaped_package"
+
+    with pytest.raises(ValueError, match="escapes"):
+        LeRobotEngine.export(escaping_run, output_path=escaped_package)
+
+    assert not escaped_package.exists()
+
+
 def test_runtime_loader_rejects_artifact_symlink_escape(tmp_path: Path) -> None:
     from physicalai.inference.manifest import Manifest, ModelSpec, PolicySpec
     from physicalai.inference.model import InferenceModel

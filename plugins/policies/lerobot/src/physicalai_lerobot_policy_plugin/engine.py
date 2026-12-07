@@ -337,7 +337,7 @@ def settings_to_flags(settings: Mapping[str, Any]) -> list[str]:
     Returns:
         One native ``--field=value`` token per setting.
     """
-    return _engine_settings_to_flags(settings, style="dotted", label="LeRobot")
+    return _engine_settings_to_flags(settings, label="LeRobot")
 
 
 def _settings_device(flattened: Mapping[str, object]) -> str | None:
