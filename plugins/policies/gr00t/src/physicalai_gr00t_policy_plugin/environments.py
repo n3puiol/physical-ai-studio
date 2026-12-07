@@ -10,11 +10,8 @@ This module is safe to import on Runtime-only hosts. It declares
 
 from __future__ import annotations
 
-import hashlib
-import json
-from collections.abc import Mapping
 from importlib import resources  # nosemgrep  # Python 3.10+ only.
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from physicalai.isolate import (
     Environment,
@@ -28,6 +25,9 @@ from physicalai.isolate import (
 
 from .package import BACKEND as FRAMEWORK
 from .package import FORMAT_NATIVE, FORMAT_OPENVINO
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 DISTRIBUTION = "physicalai-gr00t-policy-plugin"
 PROJECT_ENV = "PHYSICALAI_WORKER_PROJECT"
@@ -105,10 +105,6 @@ ENVIRONMENTS: dict[str, Environment] = {
     OPENVINO.name or "robotics-ai-suite-openvino": OPENVINO,
 }
 PACKAGE_ENVIRONMENTS: dict[str, Environment] = {FORMAT_NATIVE: NATIVE, FORMAT_OPENVINO: OPENVINO}
-_LEGACY_ACCELERATORS: dict[str, tuple[str, ...]] = {
-    "default": ("cu128",),
-    "robotics-ai-suite-openvino": ("cpu",),
-}
 
 
 def provenance(env: Environment) -> dict[str, Any]:
@@ -123,10 +119,6 @@ def provenance(env: Environment) -> dict[str, Any]:
 def match_package_environment(record: Mapping[str, Any]) -> Environment:
     """Resolve a package's saved environment record to a concrete GR00T environment.
 
-    Checks canonical ``isolate.Environment.key()`` via :func:`require_environment`
-    first, then falls back to legacy ``WorkerEnv`` v2 keys so pre-port GR00T
-    packages remain loadable.
-
     Returns:
         The matching concrete single-profile :class:`~physicalai.isolate.Environment`.
 
@@ -136,31 +128,8 @@ def match_package_environment(record: Mapping[str, Any]) -> Environment:
     try:
         return require_environment(record, ENVIRONMENTS.values())
     except (TypeError, ValueError) as exc:
-        # shortcut: pre-port GR00T packages stored WorkerEnv v2 keys; drop once no pre-port packages remain.
-        if isinstance(record, Mapping):
-            name = record.get("name")
-            key = record.get("key")
-            env = ENVIRONMENTS.get(name) if isinstance(name, str) else None
-            if env is not None and isinstance(key, str) and key == _legacy_key(env):
-                return env.for_accelerator()
         msg = (
             "This GR00T package was built in a different environment than the installed plugin provides; "
             "install the plugin version that produced it."
         )
         raise ValueError(msg) from exc
-
-
-def _legacy_key(env: Environment) -> str:
-    # shortcut: WorkerEnv v2 hash used by pre-port GR00T packages; remove with legacy fallback above.
-    name = env.name or "default"
-    accelerators = _LEGACY_ACCELERATORS.get(name, env.accelerators)
-    identity = {
-        "format": 2,
-        "framework": env.owner or FRAMEWORK,
-        "name": name,
-        "python": env.profile.python,
-        "extras": {accelerator: list(env.profile.extras) for accelerator in sorted(accelerators)},
-        "source": env.source.identity(),
-    }
-    payload = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()

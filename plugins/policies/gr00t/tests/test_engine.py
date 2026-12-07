@@ -52,8 +52,9 @@ def test_config_renders_native_flags() -> None:
 def test_settings_schema_and_studio_paths() -> None:
     schema = Gr00tEngine.config_schema("gr00t_n1d7")
     assert set(schema["required"]) == {"dataset_path", "output_dir", "embodiment_tag"}
-    assert schema["properties"]["max_steps"] == {"type": "integer", "default": 10000}
-    assert schema["properties"]["modality_config_path"]["type"] == ["string", "null"]
+    assert schema["properties"]["max_steps"]["type"] == "integer"
+    assert schema["properties"]["max_steps"]["default"] == 10000
+    assert schema["properties"]["modality_config_path"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
     assert schema["properties"]["extra_args"]["type"] == "array"
     config = Gr00tTrainConfig.from_settings(
         {"embodiment_tag": "LIBERO_PANDA", "max_steps": 3},
@@ -179,6 +180,33 @@ def test_openvino_export_runs_job_directly_and_packages_its_record(
     assert descriptor["export"]["verification"] == {"cosine": 1.0}
     assert descriptor["backbone_source"] == "nvidia/Cosmos-Reason2-2B"
     assert not (artifact / "openvino" / "physicalai_export.json").exists()
+
+
+def test_export_forwards_backend_options(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    seen: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def fake_openvino(cls: type, source: Any, output_path: Any, **kwargs: Any) -> Path:  # ruff: ignore[any-type]
+        del cls
+        seen.append(("openvino", (source, output_path), kwargs))
+        return Path(output_path)
+
+    def fake_native(cls: type, source: Any, output_path: Any, **kwargs: Any) -> Path:  # ruff: ignore[any-type]
+        del cls
+        seen.append(("native", (source, output_path), kwargs))
+        return Path(output_path)
+
+    monkeypatch.setattr(Gr00tEngine, "export_openvino", classmethod(fake_openvino))
+    monkeypatch.setattr(Gr00tEngine, "export_native", classmethod(fake_native))
+
+    ckpt = tmp_path / "ckpt"
+    out = tmp_path / "out"
+    Gr00tEngine.export(ckpt, out, "openvino", embodiment_tag="LIBERO_PANDA", precision="fp32")
+    Gr00tEngine.export(ckpt, out, "native", embodiment_tag="LIBERO_PANDA", dataset_path=tmp_path / "ds")
+
+    assert seen == [
+        ("openvino", (ckpt, out), {"embodiment_tag": "LIBERO_PANDA", "precision": "fp32"}),
+        ("native", (ckpt, out), {"embodiment_tag": "LIBERO_PANDA", "dataset_path": tmp_path / "ds"}),
+    ]
 
 
 def test_unknown_export_backends_are_rejected() -> None:

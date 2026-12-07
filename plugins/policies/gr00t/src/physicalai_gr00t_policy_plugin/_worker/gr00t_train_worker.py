@@ -29,9 +29,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import gr00t_lerobot_v3 as lerobot_v3
-from hf_progress import install_hf_progress
-from runtime_kit import guard_remote_code
-from worker_utils import argv_context, patched, single_gpu
+from physicalai_hf_progress import install_hf_progress
+from physicalai_runtime_kit import guard_remote_code
+from physicalai_worker_utils import argv_context, patched, single_gpu
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

@@ -160,9 +160,7 @@ class Gr00tEngine(TrainingEngine):
         source: Run | str | Path,
         output_path: str | Path,
         backend: str | None = FORMAT_NATIVE,
-        *,
-        n_action_steps: int | None = None,
-        gripper: BinaryGripper | None = None,
+        **options: Any,  # ruff: ignore[any-type]  # Forwarded to export_native / export_openvino.
     ) -> Path:
         """Package a native checkpoint for Runtime, natively or through OpenVINO.
 
@@ -170,8 +168,7 @@ class Gr00tEngine(TrainingEngine):
             source: Native run or checkpoint directory.
             output_path: New Runtime package directory.
             backend: ``native`` (default) or ``openvino``.
-            n_action_steps: Run only the first *n* actions of each predicted chunk.
-            gripper: Binary gripper command to send in place of the gripper prediction.
+            **options: Backend-specific options forwarded to :meth:`export_native` or :meth:`export_openvino`.
 
         Returns:
             The Runtime package directory.
@@ -180,9 +177,9 @@ class Gr00tEngine(TrainingEngine):
             ValueError: If *backend* is not ``native`` or ``openvino``.
         """
         if backend in {None, FORMAT_NATIVE}:
-            return cls.export_native(source, output_path, n_action_steps=n_action_steps, gripper=gripper)
+            return cls.export_native(source, output_path, **options)
         if backend == FORMAT_OPENVINO:
-            return cls.export_openvino(source, output_path, n_action_steps=n_action_steps, gripper=gripper)
+            return cls.export_openvino(source, output_path, **options)
         msg = f"GR00T exports 'native' or 'openvino', got {backend!r}."
         raise ValueError(msg)
 

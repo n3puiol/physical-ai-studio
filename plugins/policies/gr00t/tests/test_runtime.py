@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import json
 import logging
 import os
@@ -363,31 +362,6 @@ def test_packages_built_from_other_pins_are_refused_before_prepare(
 
     with pytest.raises(ValueError, match="different environment"):
         runtime.Gr00tRuntimeAdapter().load(artifact)
-
-
-def test_legacy_pre_port_package_matches_environment_and_loads(tmp_path: Path) -> None:
-    legacy_identity = {
-        "format": 2,
-        "framework": "gr00t",
-        "name": "default",
-        "python": "3.10",
-        "extras": {"cu128": []},
-        "source": environments.NATIVE.source.identity(),
-    }
-    legacy_key = hashlib.sha256(
-        json.dumps(legacy_identity, sort_keys=True, separators=(",", ":")).encode("utf-8"),
-    ).hexdigest()
-    artifact = _write_artifact(
-        tmp_path / package.ARTIFACT_NAME,
-        env_record={"name": "default", "key": legacy_key},
-    )
-    adapter_cls = _standin_adapter_class(tmp_path)
-    adapter = adapter_cls(interpreter=sys.executable, project=tmp_path / "checkout")
-    try:
-        adapter.load(artifact)
-        assert adapter.descriptor is not None
-    finally:
-        adapter.close()
 
 
 def test_user_managed_environment_still_requires_its_gr00t_checkout(

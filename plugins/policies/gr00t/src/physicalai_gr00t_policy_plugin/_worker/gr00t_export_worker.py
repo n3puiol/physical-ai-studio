@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Any
 
 import gr00t_lerobot_v3 as lerobot_v3
-from runtime_kit import guard_remote_code
-from worker_utils import patched
+from physicalai_runtime_kit import guard_remote_code
+from physicalai_worker_utils import patched
 
 
 def export(

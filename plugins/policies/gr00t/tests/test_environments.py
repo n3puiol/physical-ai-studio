@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 import subprocess  # ruff: ignore[suspicious-subprocess-import]  # Runs a fixed local import-isolation probe.
 import sys
@@ -90,33 +88,14 @@ def test_provenance_records_isolate_environment_key_and_source_pins() -> None:
 
 
 @pytest.mark.parametrize(
-    ("env", "legacy_accel"),
-    [(environments.NATIVE, "cu128"), (environments.OPENVINO, "cpu")],
+    "env",
+    [environments.NATIVE, environments.OPENVINO],
     ids=["default", "openvino"],
 )
-def test_match_package_environment_accepts_canonical_and_legacy_keys(
-    env: Environment,
-    legacy_accel: str,
-) -> None:
+def test_match_package_environment_accepts_canonical_keys(env: Environment) -> None:
     canonical = environments.match_package_environment(environments.provenance(env))
     assert canonical == env.for_accelerator()
     assert canonical.profiles is None
-
-    # Pre-port GR00T packages stored WorkerEnv v2 hashes.
-    legacy_identity = {
-        "format": 2,
-        "framework": "gr00t",
-        "name": env.name,
-        "python": env.profile.python,
-        "extras": {legacy_accel: []},
-        "source": env.source.identity(),
-    }
-    legacy_key = hashlib.sha256(
-        json.dumps(legacy_identity, sort_keys=True, separators=(",", ":")).encode("utf-8"),
-    ).hexdigest()
-    assert legacy_key != env.key()
-    matched = environments.match_package_environment({"name": env.name, "key": legacy_key})
-    assert matched == env.for_accelerator()
 
 
 @pytest.mark.parametrize(
@@ -148,7 +127,6 @@ def guarded_import(name, *args, **kwargs):
 builtins.__import__ = guarded_import
 import physicalai_gr00t_policy_plugin.environments
 import physicalai_gr00t_policy_plugin.package
-import physicalai_gr00t_policy_plugin.postprocessors
 import physicalai_gr00t_policy_plugin.runtime
 assert not any(name == "physicalai.engine" or name.startswith("physicalai.engine.") for name in sys.modules)
 """

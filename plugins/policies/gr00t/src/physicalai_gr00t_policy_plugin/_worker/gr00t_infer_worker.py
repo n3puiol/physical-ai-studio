@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from runtime_kit import guard_remote_code, seed_torch_rng
+from physicalai_runtime_kit import guard_remote_code, seed_torch_rng
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
