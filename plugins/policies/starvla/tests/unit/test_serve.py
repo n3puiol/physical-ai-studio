@@ -13,14 +13,22 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
-import msgpack
 import numpy as np
 import pytest
-from websockets.sync.client import connect
 
-from physicalai_starvla_policy_plugin import serve
-from physicalai_starvla_policy_plugin.openvino_package import OPENVINO_ARTIFACT
-from physicalai_starvla_policy_plugin.package import IoSpec, write_package
+msgpack = pytest.importorskip("msgpack")
+pytest.importorskip("websockets")
+
+from websockets.sync.client import connect  # ruff: ignore[module-import-not-at-top-of-file]
+
+from physicalai_starvla_policy_plugin import serve  # ruff: ignore[module-import-not-at-top-of-file]
+from physicalai_starvla_policy_plugin.openvino_package import (  # ruff: ignore[module-import-not-at-top-of-file]
+    OPENVINO_ARTIFACT,
+)
+from physicalai_starvla_policy_plugin.package import (  # ruff: ignore[module-import-not-at-top-of-file]
+    IoSpec,
+    write_package,
+)
 
 
 class FakeModel:

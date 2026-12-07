@@ -3676,7 +3676,7 @@ train = [
 requires-dist = [
     { name = "msgpack", marker = "extra == 'serve'", specifier = ">=1.0" },
     { name = "numpy", specifier = ">=1.26" },
-    { name = "physicalai", git = "https://github.com/n3puiol/physicalai.git?rev=42afee34a76551e7a0b4b07bce8733568f0b8283" },
+    { name = "physicalai", git = "https://github.com/n3puiol/physicalai.git?rev=fd78ac524855e7d0e735170bac0b8f0f947f481b" },
     { name = "physicalai-train", marker = "extra == 'train'", editable = "." },
     { name = "pytest", marker = "extra == 'tests'", specifier = ">=9.0.3" },
     { name = "uv", specifier = ">=0.13.4,<0.14" },

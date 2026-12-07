@@ -240,10 +240,10 @@ def load_reviewed_class(
 def restrict_remote_code() -> None:
     """Serve a model's own Python code only from the plugin's reviewed copies; refuse everything else.
 
-    Delegates to Runtime's staged ``runtime_kit.guard_remote_code`` with
+    Delegates to Runtime's staged ``physicalai_runtime_kit.guard_remote_code`` with
     :func:`load_reviewed_class` as the allowlist resolver.
     """
-    from runtime_kit import guard_remote_code
+    from physicalai_runtime_kit import guard_remote_code
 
     guard_remote_code(allow=load_reviewed_class)
 

@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 # Isolated workers run without their folder on sys.path; the sibling modules live there.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from distributed import (
+from physicalai_distributed import (
     DISTRIBUTED_DIR_VARIABLE,
     die_with_parent,
     leave_process_group,
@@ -105,7 +105,7 @@ def train(ctx: Any, argv: list[str] | None = None) -> dict[str, str | None]:  # 
 
     With ``--all_devices`` this worker supervises one data-parallel ``torchrun`` rank per visible
     GPU; each rank runs this module directly as ``__main__``, communicating through the staged
-    ``distributed`` worker kit.
+    ``physicalai_distributed`` worker kit.
 
     Returns:
         Mapping with ``output_dir`` and ``checkpoint`` string paths.
