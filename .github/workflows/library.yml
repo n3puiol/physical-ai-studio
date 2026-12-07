@@ -205,7 +205,7 @@ jobs:
         id: worker-env
         working-directory: library
         run: |
-          key=$(uv run --no-sync python -c "from physicalai_lerobot_policy_plugin.engine import LeRobotEngine; print(LeRobotEngine.environment_for_policy('act').key())")
+          key=$(uv run --no-sync python -c "from physicalai_lerobot_policy_plugin.engine import LeRobotEngine; print(LeRobotEngine.environment_for_policy('act').key('cpu'))")
           echo "lerobot=${key}" >> "$GITHUB_OUTPUT"
 
       - name: Restore plugin worker environments

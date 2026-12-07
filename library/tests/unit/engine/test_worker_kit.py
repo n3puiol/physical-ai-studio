@@ -16,7 +16,11 @@ from typing import Any
 import pytest
 
 from physicalai.engine import ENGINE_WORKER_KIT, BundledProject, Environment, SyncProfile, run_cli, run_job
-from physicalai.engine._worker_kit import distributed, hf_progress, worker_utils
+from physicalai.engine._worker_kit import (
+    physicalai_distributed,
+    physicalai_hf_progress,
+    physicalai_worker_utils,
+)
 
 
 def _dummy_env(tmp_path: Path) -> Environment:
@@ -46,7 +50,7 @@ def test_hf_progress_emits_steps_logs_and_sets_stop_on_cancel() -> None:
             self.callbacks.append(cb)
 
     state_out: dict[str, Any] = {}
-    Wrapped = hf_progress.install_hf_progress(BaseTrainer, ctx, callback_base=BaseCallback, state=state_out)
+    Wrapped = physicalai_hf_progress.install_hf_progress(BaseTrainer, ctx, callback_base=BaseCallback, state=state_out)
     trainer = Wrapped()
     cb = trainer.callbacks[0]
     control = SimpleNamespace(should_training_stop=False)
@@ -76,29 +80,64 @@ def test_hf_progress_emits_steps_logs_and_sets_stop_on_cancel() -> None:
     ]
 
 
+def test_hf_progress_records_cancelled_step_when_cancel_arrives_before_on_log() -> None:
+    """Cancellation arriving between ``on_step_end`` and ``on_log`` must still set ``cancelled_step``."""
+    events: list[tuple[int, int | None, dict[str, float]]] = []
+    cancelled = threading.Event()
+    ctx = SimpleNamespace(
+        cancelled=cancelled,
+        progress=lambda step, total=None, metrics=None: events.append((step, total, dict(metrics or {}))),
+    )
+
+    class BaseCallback:
+        pass
+
+    class BaseTrainer:
+        def __init__(self) -> None:
+            self.callbacks: list[Any] = []
+
+        def add_callback(self, cb: Any) -> None:
+            self.callbacks.append(cb)
+
+    state_out: dict[str, Any] = {}
+    Wrapped = physicalai_hf_progress.install_hf_progress(BaseTrainer, ctx, callback_base=BaseCallback, state=state_out)
+    cb = Wrapped().callbacks[0]
+    control = SimpleNamespace(should_training_stop=False)
+
+    cb.on_step_end(None, SimpleNamespace(global_step=4, max_steps=10), control)
+    assert control.should_training_stop is False
+    assert "cancelled_step" not in state_out
+
+    cancelled.set()
+    cb.on_log(None, SimpleNamespace(global_step=4, max_steps=10), control, logs={"loss": 0.25})
+    assert control.should_training_stop is True
+    assert state_out == {"global_step": 4, "cancelled_step": 4}
+    assert events == [(4, 10, {"loss": 0.25})]
+
+
 def test_worker_utils_single_gpu_patched_and_argv_context() -> None:
     env: dict[str, str] = {}
-    assert worker_utils.single_gpu(env) == "0"
+    assert physicalai_worker_utils.single_gpu(env) == "0"
     assert env["CUDA_VISIBLE_DEVICES"] == "0"
 
     env_multi = {"CUDA_VISIBLE_DEVICES": "2, 3"}
-    assert worker_utils.single_gpu(env_multi) == "2"
+    assert physicalai_worker_utils.single_gpu(env_multi) == "2"
     assert env_multi["CUDA_VISIBLE_DEVICES"] == "2"
 
     env_single = {"CUDA_VISIBLE_DEVICES": "1"}
-    assert worker_utils.single_gpu(env_single) is None
+    assert physicalai_worker_utils.single_gpu(env_single) is None
 
     env_dist = {"WORLD_SIZE": "2", "CUDA_VISIBLE_DEVICES": "0,1"}
-    assert worker_utils.single_gpu(env_dist) is None
+    assert physicalai_worker_utils.single_gpu(env_dist) is None
     assert env_dist["CUDA_VISIBLE_DEVICES"] == "0,1"
 
     holder = SimpleNamespace(x=1)
-    with worker_utils.patched(holder, "x", 99):
+    with physicalai_worker_utils.patched(holder, "x", 99):
         assert holder.x == 99
     assert holder.x == 1
 
     original_argv = list(sys.argv)
-    with worker_utils.argv_context(["prog", "--flag"]):
+    with physicalai_worker_utils.argv_context(["prog", "--flag"]):
         assert sys.argv == ["prog", "--flag"]
     assert sys.argv == original_argv
 
@@ -112,12 +151,12 @@ def test_distributed_supervise_relays_events_forwards_support_paths_and_cancels(
     rank_script.write_text(
         "import os, time\n"
         "from pathlib import Path\n"
-        "import distributed, plugin_mod, worker_utils\n"
-        "d = Path(os.environ[distributed.DISTRIBUTED_DIR_VARIABLE])\n"
-        "ch = distributed.FileChannel(d, 0)\n"
-        "ch.send({'type': 'progress', 'step': 1, 'total': 2, 'tag': plugin_mod.TAG, 'has_utils': callable(worker_utils.single_gpu)})\n"
+        "import physicalai_distributed, physicalai_worker_utils, plugin_mod\n"
+        "d = Path(os.environ[physicalai_distributed.DISTRIBUTED_DIR_VARIABLE])\n"
+        "ch = physicalai_distributed.FileChannel(d, 0)\n"
+        "ch.send({'type': 'progress', 'step': 1, 'total': 2, 'tag': plugin_mod.TAG, 'has_utils': callable(physicalai_worker_utils.single_gpu)})\n"
         "if os.environ.get('WAIT_CANCEL') == '1':\n"
-        "    flag = d / distributed.CANCEL\n"
+        "    flag = d / physicalai_distributed.CANCEL\n"
         "    for _ in range(100):\n"
         "        if flag.exists():\n"
         "            ch.send({'type': 'cancelled_seen'})\n"
@@ -128,7 +167,7 @@ def test_distributed_supervise_relays_events_forwards_support_paths_and_cancels(
 
     received: list[dict[str, Any]] = []
     cancelled = threading.Event()
-    was_cancelled = distributed.supervise(
+    was_cancelled = physicalai_distributed.supervise(
         [sys.executable, str(rank_script)],
         send=received.append,
         cancelled=cancelled,
@@ -151,7 +190,7 @@ def test_distributed_supervise_relays_events_forwards_support_paths_and_cancels(
     os.environ["WAIT_CANCEL"] = "1"
     try:
         assert (
-            distributed.supervise(
+            physicalai_distributed.supervise(
                 [sys.executable, str(rank_script)],
                 send=on_event,
                 cancelled=cancel_flag,
@@ -174,12 +213,12 @@ def test_run_job_and_run_cli_forward_engine_worker_kit_support_paths(tmp_path: P
     script.write_text(
         "import json\n"
         "from pathlib import Path\n"
-        "import distributed, hf_progress, worker_utils\n"
+        "import physicalai_distributed, physicalai_hf_progress, physicalai_worker_utils\n"
         "def run_check(ctx, out: str | None = None) -> dict:\n"
         "    res = {\n"
-        "        'has_hf': callable(hf_progress.install_hf_progress),\n"
-        "        'has_dist': callable(distributed.supervise),\n"
-        "        'has_utils': callable(worker_utils.single_gpu),\n"
+        "        'has_hf': callable(physicalai_hf_progress.install_hf_progress),\n"
+        "        'has_dist': callable(physicalai_distributed.supervise),\n"
+        "        'has_utils': callable(physicalai_worker_utils.single_gpu),\n"
         "        'support_count': len(ctx.support_paths),\n"
         "    }\n"
         "    if out is not None:\n"
@@ -217,9 +256,9 @@ def test_engine_worker_kit_has_no_physicalai_or_ml_top_level_imports() -> None:
 import sys
 sys.path.insert(0, {str(ENGINE_WORKER_KIT)!r})
 before = set(sys.modules)
-import distributed, hf_progress, worker_utils
-after = set(sys.modules) - before
-forbidden = [m for m in after if m.startswith(("physicalai", "torch", "transformers", "numpy"))]
+import physicalai_distributed, physicalai_hf_progress, physicalai_worker_utils
+after = set(sys.modules) - before - {{"physicalai_distributed", "physicalai_hf_progress", "physicalai_worker_utils"}}
+forbidden = [m for m in after if m == "physicalai" or m.startswith(("physicalai.", "torch", "transformers", "numpy"))]
 assert not forbidden, forbidden
 """
     res = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)

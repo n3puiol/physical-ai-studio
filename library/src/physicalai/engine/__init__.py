@@ -57,7 +57,6 @@ from ._runner import (
     record_run,
     run_cli,
     run_job,
-    run_subprocess_job,
     run_worker,
     visible_devices,
 )
@@ -401,7 +400,6 @@ __all__ = [
     "resolve_worker_device",
     "run_cli",
     "run_job",
-    "run_subprocess_job",
     "run_worker",
     "runtime_package",
     "settings_to_flags",

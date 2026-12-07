@@ -199,7 +199,7 @@ def supervise(
         directory = Path(temporary)
         events = directory / EVENTS
         events.touch()
-        environment = {key: value for key, value in os.environ.items() if key != "PHYSICALAI_WORKER_PROTOCOL_FD"}
+        environment = dict(os.environ)
         environment[dir_variable] = str(directory)
         pythonpath = _build_pythonpath(
             environment.get("PYTHONPATH"),

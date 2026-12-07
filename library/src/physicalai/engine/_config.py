@@ -9,10 +9,8 @@ import dataclasses
 import json
 import re
 import sys
-import types
 from collections.abc import Collection, Mapping, Sequence
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, Union, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Any, ClassVar, Self, get_origin, get_type_hints
 
 from physicalai.isolate import resolve_accelerator
 
@@ -21,7 +19,6 @@ if TYPE_CHECKING:
 
 _SETTING_NAME_RE = re.compile(r"[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*")
 _DEFAULT_MAX_DEPTH = 10
-_JSON_TYPES: dict[type, str] = {str: "string", int: "integer", float: "number", bool: "boolean", Path: "string"}
 
 
 def dataclass_json_schema(config_type: type) -> dict[str, Any]:
@@ -117,36 +114,16 @@ def format_native_value(value: object) -> str:
 def settings_to_flags(
     settings: Mapping[str, Any],
     *,
-    style: Literal["dotted", "kebab"] = "dotted",
     max_depth: int = _DEFAULT_MAX_DEPTH,
     label: str | None = None,
 ) -> list[str]:
-    """Convert settings into native CLI flags in ``dotted`` or ``kebab`` style.
-
-    - ``dotted``: ``--section.field=value`` (draccus / LeRobot style).
-    - ``kebab``: ``--field-name value`` with ``--flag`` / ``--no-flag`` booleans
-      and ``None`` omitted (argparse / tyro style).
+    """Convert nested settings into ``--section.field=value`` CLI flags.
 
     Returns:
         Ordered list of CLI flag tokens.
-
-    Raises:
-        ValueError: If *style* is not ``"dotted"`` or ``"kebab"``.
     """
     flattened = flatten_dotted_settings(settings, max_depth=max_depth, label=label)
-    if style == "dotted":
-        return [f"--{name}={format_native_value(value)}" for name, value in flattened.items()]
-    if style == "kebab":
-        flags: list[str] = []
-        for name, value in flattened.items():
-            flag = "--" + name.replace("_", "-")
-            if isinstance(value, bool):
-                flags.append(flag if value else flag.replace("--", "--no-", 1))
-            elif value is not None:
-                flags.extend([flag, str(value)])
-        return flags
-    msg = f"Unsupported flag style {style!r}; choose 'dotted' or 'kebab'."
-    raise ValueError(msg)
+    return [f"--{name}={format_native_value(value)}" for name, value in flattened.items()]
 
 
 def parse_cli_flags(argv: Sequence[str], flags: Collection[str]) -> dict[str, str]:
@@ -282,38 +259,14 @@ class DataclassCliConfig:
         """Return a JSON schema describing this dataclass's fields.
 
         Returns:
-            JSON schema with ``properties``, ``required``, and ``additionalProperties: False``.
+            JSON schema produced by :func:`dataclass_json_schema` with ``title`` applied.
         """
-        hints = get_type_hints(cls)
-        properties: dict[str, Any] = {}
-        required: list[str] = []
-        for item in dataclasses.fields(cls):  # type: ignore[arg-type]
-            properties[item.name] = _json_property(hints[item.name], item)
-            if item.default is dataclasses.MISSING and item.default_factory is dataclasses.MISSING:
-                required.append(item.name)
-        return {
-            "title": title or cls._schema_title or cls.__name__,
-            "type": "object",
-            "properties": properties,
-            "required": required,
-            "additionalProperties": False,
-        }
-
-
-def _json_property(annotation: Any, item: dataclasses.Field[Any]) -> dict[str, Any]:  # ruff: ignore[any-type]
-    origin = get_origin(annotation)
-    if origin is tuple:
-        elem_args = get_args(annotation)
-        elem_type = elem_args[0] if elem_args else str
-        item_schema = {"type": _JSON_TYPES.get(elem_type, "string")}
-        schema: dict[str, Any] = {"type": "array", "items": item_schema}
-    else:
-        members = get_args(annotation) if origin in {Union, types.UnionType} else (annotation,)
-        names = ["null" if member is type(None) else _JSON_TYPES.get(member, "string") for member in members]
-        schema = {"type": names[0] if len(names) == 1 else names}
-    if item.default is not dataclasses.MISSING:
-        schema["default"] = str(item.default) if isinstance(item.default, Path) else item.default
-    return schema
+        schema = dataclass_json_schema(cls)
+        resolved_title = title or cls._schema_title
+        if resolved_title is not None:
+            schema["title"] = resolved_title
+        schema["additionalProperties"] = False
+        return schema
 
 
 __all__ = [

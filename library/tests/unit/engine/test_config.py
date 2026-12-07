@@ -81,7 +81,7 @@ def test_flatten_format_and_settings_to_flags() -> None:
     assert format_native_value(None) == "null"
     assert format_native_value([1, 2]) == "[1,2]"
 
-    dotted = settings_to_flags(nested, style="dotted")
+    dotted = settings_to_flags(nested)
     assert dotted == [
         "--policy.type=act",
         "--policy.use_amp=true",
@@ -91,9 +91,6 @@ def test_flatten_format_and_settings_to_flags() -> None:
         "--steps=100",
     ]
 
-    kebab = settings_to_flags({"max_steps": 50, "use_wandb": False, "tune_llm": True, "empty": None}, style="kebab")
-    assert kebab == ["--max-steps", "50", "--no-use-wandb", "--tune-llm"]
-
     with pytest.raises(ValueError, match="Invalid setting name"):
         flatten_dotted_settings({"bad name": 1})
 
@@ -102,9 +99,6 @@ def test_flatten_format_and_settings_to_flags() -> None:
         deep = {"nest": deep}
     with pytest.raises(ValueError, match="maximum nesting depth"):
         flatten_dotted_settings(deep, max_depth=3)
-
-    with pytest.raises(ValueError, match="Unsupported flag style"):
-        settings_to_flags({"a": 1}, style="other")  # type: ignore[arg-type]
 
 
 def test_parse_cli_flags_and_resolve_worker_device() -> None:
@@ -176,9 +170,13 @@ def test_dataclass_cli_config_mixin() -> None:
 
     schema = SampleConfig.json_schema()
     assert schema["title"] == "Sample training"
+    assert SampleConfig.json_schema(title="Custom title")["title"] == "Custom title"
     assert schema["required"] == ["dataset_path", "output_dir"]
     assert schema["additionalProperties"] is False
-    assert schema["properties"]["max_steps"] == {"type": "integer", "default": 100}
-    assert schema["properties"]["output_dir"] == {"type": "string"}
-    assert schema["properties"]["resume_from"] == {"type": ["string", "null"], "default": None}
-    assert schema["properties"]["extra_args"] == {"type": "array", "items": {"type": "string"}}
+    assert schema["properties"]["max_steps"]["type"] == "integer"
+    assert schema["properties"]["max_steps"]["default"] == 100
+    assert schema["properties"]["output_dir"]["type"] == "string"
+    assert schema["properties"]["resume_from"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
+    assert schema["properties"]["resume_from"]["default"] is None
+    assert schema["properties"]["extra_args"]["type"] == "array"
+    assert schema["properties"]["extra_args"]["items"] == {"type": "string"}

@@ -84,7 +84,7 @@ def _native_model_directory(source: Run | str | Path) -> Path:
     for rel in ("pretrained_model", "checkpoints/last/pretrained_model"):
         candidate = root / rel
         if candidate.exists() or candidate.is_symlink():
-            resolved = contained_path(root, rel, kind="dir")
+            resolved = contained_path(root, rel, kind="dir", allow_symlinks=True)
             if (resolved / "config.json").is_file():
                 return resolved
 
