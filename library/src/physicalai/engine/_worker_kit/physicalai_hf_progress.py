@@ -21,6 +21,18 @@ def _finite_metrics(logs: Any) -> dict[str, float]:  # ruff: ignore[any-type]
     }
 
 
+def _check_cancel(
+    ctx: Any,  # ruff: ignore[any-type]
+    state: dict[str, Any] | None,
+    control: Any,  # ruff: ignore[any-type]
+    step: int | None,
+) -> None:
+    if ctx.cancelled.is_set():
+        if state is not None:
+            state["cancelled_step"] = step
+        control.should_training_stop = True
+
+
 def _make_progress_callback(
     callback_base: type,
     ctx: Any,  # ruff: ignore[any-type]
@@ -53,8 +65,9 @@ def _make_progress_callback(
                 self.flush()
             else:
                 self._emit_direct_log(train_state)
-            if ctx.cancelled.is_set():
-                control.should_training_stop = True
+            raw_step = getattr(train_state, "global_step", None)
+            step = int(raw_step) if raw_step is not None else self.last_emitted
+            _check_cancel(ctx, state, control, step)
             return control
 
         def _emit_direct_log(self, train_state: Any) -> None:  # ruff: ignore[any-type]
@@ -83,10 +96,7 @@ def _make_progress_callback(
                 state["global_step"] = step
             max_steps = getattr(train_state, "max_steps", None)
             self.pending = (step, int(max_steps) if max_steps else None)
-            if ctx.cancelled.is_set():
-                if state is not None:
-                    state["cancelled_step"] = step
-                control.should_training_stop = True
+            _check_cancel(ctx, state, control, step)
             return control
 
         def on_train_end(
