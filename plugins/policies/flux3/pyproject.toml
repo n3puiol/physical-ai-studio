@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "physicalai-flux3-policy-plugin"
+version = "0.1.0"
+description = "Native FLUX 3 Action training for Physical AI"
+readme = "README.md"
+requires-python = ">=3.12, <3.15"
+license = "Apache-2.0"
+# No flux-action, torch or natten here: they live only in the locked worker project under env/.
+# Framework pinned by Git commit, so no version range is declared (the env lock identifies it).
+dependencies = [
+    "physicalai>=0.4.1.dev0,<0.5",
+    # physicalai.engine (TrainingEngine, Environment, run_worker) ships in physicalai-train.
+    # shortcut: base dep while the engine is the plugin's only feature; move to a `train` extra
+    # once a Runtime adapter exists, as in the lerobot plugin.
+    "physicalai-train>=0.3.0",
+]
+
+[project.optional-dependencies]
+tests = ["pytest>=9.0.3"]
+
+[project.entry-points."physicalai.engines"]
+flux3 = "physicalai_flux3_policy_plugin.engine:Flux3Engine"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/physicalai_flux3_policy_plugin"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/physicalai_flux3_policy_plugin/env/pyproject.toml" = "physicalai_flux3_policy_plugin/env/pyproject.toml"
+"src/physicalai_flux3_policy_plugin/env/uv.lock" = "physicalai_flux3_policy_plugin/env/uv.lock"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/README.md",
+    "/pyproject.toml",
+    "/src/physicalai_flux3_policy_plugin/**",
+]
+
+[tool.hatch.build.targets.sdist.force-include]
+"src/physicalai_flux3_policy_plugin/env/pyproject.toml" = "src/physicalai_flux3_policy_plugin/env/pyproject.toml"
+"src/physicalai_flux3_policy_plugin/env/uv.lock" = "src/physicalai_flux3_policy_plugin/env/uv.lock"
+
+[tool.uv.sources]
+# shortcut: n3puiol/physicalai fork (feat/isolate-plugin-defaults: isolate Wave 1 helpers & LoadPlan);
+# move to an openvinotoolkit/physicalai rev before merging.
+physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "42afee34a76551e7a0b4b07bce8733568f0b8283" }
+physicalai-train = { path = "../../../library", editable = true }
+
+[tool.ruff]
+extend = "../../../pyproject.toml"
+src = ["src", "tests"]
+extend-exclude = ["tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["undocumented-public-function", "assert", "import-private-name", "private-member-access"]
+# The worker imports flux_action only after the host accepts its handshake.
+"src/physicalai_flux3_policy_plugin/_worker.py" = ["import-outside-top-level"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+show_error_codes = true
+explicit_package_bases = true
