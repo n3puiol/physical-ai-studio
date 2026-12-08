@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING, Any
 
 from physicalai.inference.utils import contained_path
 
-from ._worker import starvla_openvino_pipeline as pipeline
-from ._worker.starvla_worker_common import DEFAULT_BACKBONE, OPENVINO_EXPORT_POLICIES, unsupported_backbone
-from .package import ARTIFACT, RESET_CALLBACK, IoSpec, framework_from_config, parse_config_overrides, write_package
+from . import openvino_pipeline as pipeline
+from .models import DEFAULT_BACKBONE, OPENVINO_EXPORT_POLICIES, unsupported_backbone
+from .package import ARTIFACT, IoSpec, framework_from_config, parse_config_overrides, write_package
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -165,6 +165,5 @@ def write_openvino_package(
             backend=BACKEND,
             artifact=OPENVINO_ARTIFACT,
             created_by="physicalai-starvla-policy-plugin",
-            callbacks=(RESET_CALLBACK,),
         )
     return destination

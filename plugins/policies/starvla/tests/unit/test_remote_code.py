@@ -7,12 +7,10 @@ import hashlib
 import importlib
 import shutil
 import sys
-from importlib import resources
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from physicalai.inference.adapters.isolated import RUNTIME_WORKER_KIT
 
 from physicalai_starvla_policy_plugin import environments
 from physicalai_starvla_policy_plugin._worker import starvla_worker_common as common
@@ -23,9 +21,7 @@ REMOTE_CODE = WORKER / "remote_code"
 
 @pytest.fixture
 def worker_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The workers import the vendored packages as ``remote_code`` and staged ``runtime_kit``.
-    with resources.as_file(RUNTIME_WORKER_KIT) as runtime_kit_dir:
-        monkeypatch.syspath_prepend(str(runtime_kit_dir))
+    # The workers import sibling modules and vendored ``remote_code`` from WORKER_DIR.
     monkeypatch.syspath_prepend(str(WORKER))
 
 
@@ -81,6 +77,40 @@ def test_transformers_asks_the_reviewed_loader(monkeypatch: pytest.MonkeyPatch, 
         auto_factory.get_class_from_dynamic_module("modeling_molmo2.Molmo2ForCausalLM", str(tmp_path))
     with pytest.raises(RuntimeError, match=r"modeling_molmo2\.py\) has not been reviewed"):
         dynamic.get_class_from_dynamic_module("modeling_molmo2.Molmo2ForCausalLM", str(tmp_path))
+
+
+@pytest.mark.usefixtures("worker_path")
+def test_guard_remote_code_refuses_all_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    pytest.importorskip("transformers")
+    dynamic = importlib.import_module("transformers.dynamic_module_utils")
+    auto_factory = importlib.import_module("transformers.models.auto.auto_factory")
+    monkeypatch.setattr(dynamic, "get_class_from_dynamic_module", dynamic.get_class_from_dynamic_module)
+    monkeypatch.setattr(auto_factory, "get_class_from_dynamic_module", auto_factory.get_class_from_dynamic_module)
+
+    common.guard_remote_code()
+
+    with pytest.raises(RuntimeError, match="disabled in isolated workers"):
+        auto_factory.get_class_from_dynamic_module(
+            "processing_action_tokenizer.UniversalActionProcessor",
+            str(tmp_path),
+        )
+
+
+@pytest.mark.usefixtures("worker_path")
+def test_openvino_export_load_restricts_remote_code_first(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    worker = importlib.import_module("starvla_openvino_export")
+    order: list[str] = []
+
+    def fake_restrict() -> None:
+        order.append("restrict_remote_code")
+        msg = "stop-after-guard"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(worker, "restrict_remote_code", fake_restrict)
+    job = worker.Export(artifact=tmp_path, output=tmp_path / "out", weights="fp16", image_size=(4, 4))
+    with pytest.raises(RuntimeError, match="stop-after-guard"):
+        worker.load(job)
+    assert order == ["restrict_remote_code"]
 
 
 def _fast_folder(root: Path) -> Path:

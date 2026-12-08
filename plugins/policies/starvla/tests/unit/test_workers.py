@@ -16,7 +16,6 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from physicalai.engine import ENGINE_WORKER_KIT
 from safetensors.torch import load_file, save_file
 from torch.utils.data import DataLoader
 
@@ -48,7 +47,6 @@ class _FakeContext:
 
 @pytest.fixture
 def train_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    monkeypatch.syspath_prepend(str(ENGINE_WORKER_KIT))
     monkeypatch.syspath_prepend(str(Path(str(environments.WORKER_DIR))))
     worker = importlib.import_module("starvla_train_worker")
     events: list[dict] = []
@@ -833,26 +831,27 @@ def test_mapping_check_follows_the_state_the_checkpoint_was_trained_on(train_wor
 
 
 @pytest.mark.parametrize(
-    ("worker", "support_paths"),
+    "module_name",
     [
-        (environments.WORKER_DIR / "starvla_train_worker.py", (str(ENGINE_WORKER_KIT),)),
-        (environments.WORKER_DIR / "starvla_infer_worker.py", ()),
-        (environments.WORKER_DIR / "starvla_openvino_export.py", ()),
+        "starvla_train_worker",
+        "starvla_infer_worker",
+        "starvla_openvino_export",
     ],
-    ids=lambda item: Path(str(item)).stem if not isinstance(item, tuple) else "support",
 )
-def test_worker_finds_its_sibling_modules_without_its_folder_on_sys_path(
-    worker: object,
-    support_paths: tuple[str, ...],
+def test_workers_import_with_only_worker_dir_on_sys_path(
+    module_name: str,
     tmp_path: Path,
 ) -> None:
-    """Isolated launches keep the worker's folder off ``sys.path``; its own imports must still resolve."""
-    script = str(Path(str(worker)))
-    load = (
-        "import runpy, sys; sys.path.extend(sys.argv[2:]); runpy.run_path(sys.argv[1], run_name='worker_import_check')"
+    """Isolated launches place only ``WORKER_DIR`` on ``sys.path``; every worker must import cleanly."""
+    worker_dir = str(Path(str(environments.WORKER_DIR)).resolve())
+    code = (
+        "import importlib, sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "importlib.import_module(sys.argv[2]); "
+        "assert 'physicalai_starvla_policy_plugin' not in sys.modules"
     )
     result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  # No untrusted arguments.
-        [sys.executable, "-I", "-c", load, script, *support_paths],
+        [sys.executable, "-I", "-c", code, worker_dir, module_name],
         cwd=tmp_path,
         capture_output=True,
         text=True,

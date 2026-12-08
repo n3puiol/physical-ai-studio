@@ -17,6 +17,7 @@ synthetic observation within the weight format's tolerance.
 from __future__ import annotations
 
 import gc
+import importlib.util
 import json
 import shutil
 import sys
@@ -26,11 +27,27 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from starvla_worker_common import (
+    OPENVINO_EXPORT_POLICIES,
+    restore_qwen3_vl_hidden_states,
+    restrict_remote_code,
+    trained_with_state,
+)
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import starvla_openvino_pipeline as pipeline
-from starvla_worker_common import restore_qwen3_vl_hidden_states, trained_with_state
+def _load_openvino_pipeline() -> Any:
+    path = Path(__file__).resolve().parents[1] / "openvino_pipeline.py"
+    spec = importlib.util.spec_from_file_location("_starvla_openvino_pipeline", path)
+    if spec is None or spec.loader is None:
+        msg = f"Cannot load StarVLA OpenVINO pipeline from {path}."
+        raise ImportError(msg)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+pipeline = _load_openvino_pipeline()
 
 # Largest acceptable |OpenVINO - PyTorch| on normalized actions, and smallest cosine, per weight format.
 TOLERANCE = {"fp32": (1e-3, 0.99999), "fp16": (5e-2, 0.9999), "int8": (1e-1, 0.999)}
@@ -44,7 +61,6 @@ STATE_TOLERANCE = 1e-5
 UNNORMALIZE_TOLERANCE = 1e-4
 SENTINEL = "\x00INSTRUCTION\x00"
 VALIDATION_TASK = "put the bowl on the plate"
-POLICIES = ("QwenGR00T", "QwenPI", "QwenOFT")
 # QwenOFT reads state as text with StarVLA's default bin count (``add_discretized_state_to_instruction``).
 STATE_PROMPT_BINS = 256
 
@@ -362,6 +378,7 @@ def load(export: Export) -> None:
     Raises:
         ExportError: If the checkpoint or mapping has no OpenVINO export.
     """
+    restrict_remote_code()
     restore_qwen3_vl_hidden_states()
     from deployment.model_server.policy_norm_processor import _resolve_robot_type
     from deployment.model_server.policy_wrapper import PolicyServerWrapper
@@ -376,7 +393,9 @@ def load(export: Export) -> None:
         _resolve_robot_type(OmegaConf.to_container(cfg), export.descriptor["unnorm_key"])
     ]
     problems = {
-        f"Only {', '.join(POLICIES)} have an OpenVINO export.": cfg.framework.name not in POLICIES,
+        f"Only {', '.join(OPENVINO_EXPORT_POLICIES)} have an OpenVINO export.": (
+            cfg.framework.name not in OPENVINO_EXPORT_POLICIES
+        ),
         "Checkpoints trained with obs_image_size have no OpenVINO export yet.": bool(
             getattr(cfg.datasets.vla_data, "obs_image_size", None),
         ),

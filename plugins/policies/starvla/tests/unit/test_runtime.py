@@ -1,21 +1,21 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Observation mappings and IsolatedRuntimeAdapter lifecycle with a real tiny worker process."""
+"""Observation mappings and flat StarVLARuntimeAdapter lifecycle with a real tiny worker process."""
 
 import dataclasses
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 from physicalai.inference import InferenceModel
-from physicalai.inference.adapters.isolated import LoadPlan
+from physicalai.inference.manifest import ComponentSpec, Manifest, ModelSpec, PolicySpec
 from physicalai.isolate import Environment
 
-from physicalai_starvla_policy_plugin import openvino_runtime, runtime
+from physicalai_starvla_policy_plugin import environments, runtime
 from physicalai_starvla_policy_plugin.package import ARTIFACT, IoSpec
 
 _STANDIN_INFER_WORKER = """
@@ -33,6 +33,9 @@ class InferenceHandler:
 
     def load(self, artifact: str, descriptor: dict, device: str) -> dict:
         del artifact, device
+        if descriptor.get("unnorm_key") == "boom":
+            msg = "simulated worker load failure"
+            raise RuntimeError(msg)
         self.mapping = descriptor["io"]["action"]
         self.env_seen = {
             "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE"),
@@ -58,7 +61,7 @@ class InferenceHandler:
 
     def reset(self) -> dict:
         self.resets += 1
-        return {}
+        return {"resets": self.resets}
 """
 
 
@@ -109,6 +112,11 @@ def test_action_mapping(io: IoSpec) -> None:
         runtime.flatten_actions({"action.arm": np.zeros((1, 2)), "action.gripper": np.zeros((2, 1))}, io)
     with pytest.raises(ValueError, match="shape or values"):
         runtime.flatten_actions({"action.arm": np.full((2, 2), np.nan), "action.gripper": np.zeros((2, 1))}, io)
+    with pytest.raises(ValueError, match="action keys"):
+        runtime.flatten_actions(
+            {"action.arm": np.ones((2, 2)), "action.gripper": np.ones((2, 1)), "action.extra": np.ones((2, 1))},
+            io,
+        )
 
 
 @pytest.fixture
@@ -117,14 +125,14 @@ def standin_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     worker_dir.mkdir()
     (worker_dir / "starvla_infer_worker.py").write_text(_STANDIN_INFER_WORKER, encoding="utf-8")
     monkeypatch.setattr(runtime.StarVLARuntimeAdapter, "entrypoint", worker_dir)
-    original_prepare_load = runtime.StarVLARuntimeAdapter.prepare_load
+    original_package_env = runtime.package_environment
 
-    def plan_without_package(self: runtime.StarVLARuntimeAdapter, artifact: Path) -> LoadPlan:
+    def spec_without_package(descriptor: dict) -> environments.PolicyEnvironment:
         # Clear package verification only because the host test venv does not install `starvla`.
-        plan = original_prepare_load(self, artifact)
-        env = plan.env
+        spec = original_package_env(descriptor)
+        env = spec.env
         return dataclasses.replace(
-            plan,
+            spec,
             env=Environment(
                 source=env.source,
                 profile=env.profile,
@@ -135,7 +143,7 @@ def standin_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             ),
         )
 
-    monkeypatch.setattr(runtime.StarVLARuntimeAdapter, "prepare_load", plan_without_package)
+    monkeypatch.setattr(runtime, "package_environment", spec_without_package)
     return worker_dir
 
 
@@ -158,6 +166,78 @@ def test_runtime_manifest_load_predict_reset(package: Path, standin_worker: Path
     assert model.adapter._worker is None
 
 
+@pytest.mark.parametrize(
+    "legacy_callback",
+    [False, True],
+    ids=["no-callbacks", "legacy-reset-callback"],
+)
+def test_inference_model_reset_calls_adapter_reset_once(
+    package: Path,
+    standin_worker: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    legacy_callback: bool,
+) -> None:
+    """``InferenceModel.reset()`` calls ``adapter.reset()`` once even on legacy manifests with StarVLAResetCallback."""
+    del standin_worker
+    callbacks = (
+        [ComponentSpec(class_path="physicalai_starvla_policy_plugin.runtime.StarVLAResetCallback")]
+        if legacy_callback
+        else []
+    )
+    Manifest(
+        policy=PolicySpec(name="QwenGR00T"),
+        model=ModelSpec(artifacts={"starvla": ARTIFACT}, callbacks=callbacks),
+    ).save(package / "manifest.json")
+
+    with InferenceModel(package, device="cuda", seed=5, interpreter=sys.executable) as model:
+        reset_spy = Mock(wraps=model.adapter.reset)
+        monkeypatch.setattr(model.adapter, "reset", reset_spy)
+        worker_call_spy = Mock(wraps=model.adapter._worker.call)
+        monkeypatch.setattr(model.adapter._worker, "call", worker_call_spy)
+
+        model.reset()
+
+        assert reset_spy.call_count == 1
+        assert [call.args[0] for call in worker_call_spy.call_args_list] == ["reset"]
+
+
+def test_atomic_reload_failure_preserves_existing_worker(
+    package: Path,
+    standin_worker: Path,
+    observation: dict,
+    tmp_path: Path,
+) -> None:
+    """A failed reload closes the new worker and keeps the previously loaded worker usable."""
+    del standin_worker
+    bad_artifact = tmp_path / "bad.starvla"
+    bad_artifact.mkdir()
+    # Copy descriptor from package with unnorm_key="boom" so the stand-in worker fails inside load().
+    import shutil  # ruff: ignore[import-outside-top-level]
+
+    shutil.copytree(package / ARTIFACT, bad_artifact, dirs_exist_ok=True)
+    desc_path = bad_artifact / "package.json"
+    desc = json.loads(desc_path.read_text())
+    desc["unnorm_key"] = "boom"
+    desc_path.write_text(json.dumps(desc))
+
+    with runtime.StarVLARuntimeAdapter(device="cuda", seed=7, interpreter=sys.executable) as adapter:
+        adapter.load(package / ARTIFACT)
+        original_worker = adapter._worker
+        before = adapter.predict(observation)["action"]
+        assert before.max() == 7
+
+        with pytest.raises(RuntimeError, match="simulated worker load failure"):
+            adapter.load(bad_artifact)
+
+        assert adapter._worker is original_worker
+        assert not original_worker.closed
+        after = adapter.predict(observation)["action"]
+        assert after.max() == 8
+    assert adapter._worker is None
+    assert original_worker.closed
+
+
 def test_packages_with_other_pins_are_refused_before_prepare(
     package: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -170,12 +250,3 @@ def test_packages_with_other_pins_are_refused_before_prepare(
 
     with pytest.raises(ValueError, match="pins differ"):
         runtime.StarVLARuntimeAdapter().load(package / ARTIFACT)
-
-
-def test_reset_callback_accepts_both_native_and_openvino_adapters() -> None:
-    for adapter in (runtime.StarVLARuntimeAdapter(), openvino_runtime.StarVLAOpenVINOAdapter()):
-        callback = runtime.StarVLAResetCallback()
-        callback.on_load(SimpleNamespace(adapter=adapter))
-        callback.on_reset()
-    with pytest.raises(TypeError, match="StarVLA Runtime adapter"):
-        runtime.StarVLAResetCallback().on_load(SimpleNamespace(adapter=object()))

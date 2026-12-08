@@ -351,8 +351,8 @@ class StarVLAPipeline:
 
     def __init__(self, artifact: Path, device: str = "CPU", config: dict[str, Any] | None = None) -> None:
         """Compile the three graphs and load the tokenizer and embedding table."""
-        import openvino as ov  # Keep the module importable for pure-numpy helpers.
-        from tokenizers import Tokenizer
+        import openvino as ov  # ruff: ignore[import-outside-top-level]  # Keep pure-numpy helpers importable.
+        from tokenizers import Tokenizer  # ruff: ignore[import-outside-top-level]
 
         self.artifact = artifact
         self.descriptor = load_descriptor(artifact)

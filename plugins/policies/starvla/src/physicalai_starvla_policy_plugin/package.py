@@ -12,9 +12,16 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from physicalai.inference.utils import ModalityIoSpec, contained_path, pack_action_chunk, split_observation
+import numpy as np
+from physicalai.inference.utils import (
+    ModalityIoSpec,
+    contained_path,
+    extract_images,
+    pack_action_chunk,
+    split_observation,
+)
 
-from ._worker.starvla_worker_common import (
+from .models import (
     BACKBONES,
     DEFAULT_BACKBONE,
     FAST_TOKENIZER_FILES,
@@ -28,14 +35,11 @@ from ._worker.starvla_worker_common import (
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    import numpy as np
-
     from . import environments
 
 BACKEND = "starvla"
 ARTIFACT = "policy.starvla"
 RUN_INFO = "physicalai_run.json"
-RESET_CALLBACK = "physicalai_starvla_policy_plugin.runtime.StarVLAResetCallback"
 # StarVLA picks its VLM implementation by a substring of the backbone path (BACKBONES); packages name
 # the backbone folder after it and record that name as "backbone" in package.json. Packages without
 # the field hold Qwen3-VL.
@@ -77,30 +81,36 @@ class IoSpec(ModalityIoSpec):
     action: dict[str, tuple[int, int]]
 
     def __post_init__(self) -> None:
-        """Reject ambiguous or incomplete robot mappings."""
+        """Reject ambiguous or incomplete robot mappings.
+
+        Raises:
+            ValueError: If modality prefixes are invalid or action slices are empty/non-contiguous.
+        """
         super().__post_init__()
-        self.validate(require_prefixes=True, allow_empty_state=True, contiguous_action=True)
+        if not self.cameras or any(not k.startswith("video.") or not v for k, v in self.cameras.items()):
+            msg = "Camera mapping must map 'video.*' keys to non-empty Runtime camera names."
+            raise ValueError(msg)
+        if any(not k.startswith("state.") for k in self.state):
+            msg = "State mapping keys must start with 'state.'."
+            raise ValueError(msg)
+        if not self.action or any(not k.startswith("action.") for k in self.action):
+            msg = "Action mapping must map 'action.*' keys to slices."
+            raise ValueError(msg)
+        cursor = 0
+        for start, end in sorted(self.action.values()):
+            if start != cursor:
+                msg = "Action slices must cover [0, action_dim) contiguously."
+                raise ValueError(msg)
+            cursor = end
 
     @classmethod
-    def from_dict(  # type: ignore[override]
-        cls,
-        data: Any,  # ruff: ignore[any-type]  # Untrusted JSON payload.
-        *,
-        require_prefixes: bool = True,
-        allow_empty_state: bool = True,
-        contiguous_action: bool = True,
-    ) -> IoSpec:
+    def from_dict(cls, data: Any) -> IoSpec:  # ruff: ignore[any-type]  # Untrusted JSON payload.
         """Validate the JSON form of an I/O mapping, which may come from an untrusted package.
 
         Returns:
             Validated mapping.
         """
-        spec = ModalityIoSpec.from_dict(
-            data,
-            require_prefixes=require_prefixes,
-            allow_empty_state=allow_empty_state,
-            contiguous_action=contiguous_action,
-        )
+        spec = ModalityIoSpec.from_dict(data)
         return cls(cameras=spec.cameras, state=spec.state, action=spec.action)
 
 
@@ -347,7 +357,6 @@ def write_package(
         backend=BACKEND,
         artifact=ARTIFACT,
         created_by="physicalai-starvla-policy-plugin",
-        callbacks=(RESET_CALLBACK,),
         sources=(checkpoint, backbone),
     ) as artifact:
         model = artifact / "model"
@@ -475,8 +484,33 @@ def to_observation(inputs: Mapping[str, Any], io: IoSpec) -> dict[str, Any]:
 
     Returns:
         Named uint8 images, raw float32 states, and task text.
+
+    Raises:
+        KeyError: If a required camera, state, or task key is missing.
+        ValueError: If float images are outside ``[0, 1]``, images are invalid, or ``task`` is not a string.
     """
-    return split_observation(inputs, io, strict_unit_float=True)
+    default_camera = next(iter(io.cameras.values())) if len(io.cameras) == 1 else None
+    images = extract_images(inputs, default_camera=default_camera)
+    for camera in io.cameras.values():
+        if camera in images:
+            arr = np.asarray(images[camera])
+            if not np.isfinite(arr).all() or (
+                np.issubdtype(arr.dtype, np.floating) and (float(arr.min()) < 0.0 or float(arr.max()) > 1.0)
+            ):
+                msg = f"Images for camera {camera!r} must be finite uint8 or float in [0, 1]."
+                raise ValueError(msg)
+    try:
+        return split_observation(inputs, io)
+    except KeyError as error:
+        if "task" in inputs and "task" in str(error):
+            msg = "Observation requires a single task instruction string."
+            raise ValueError(msg) from error
+        raise
+    except ValueError as error:
+        if "image" in str(error).lower() and "images" not in str(error).lower():
+            msg = f"Invalid images: {error}"
+            raise ValueError(msg) from error
+        raise
 
 
 def flatten_actions(actions: Mapping[str, Any], io: IoSpec) -> np.ndarray:
@@ -484,5 +518,17 @@ def flatten_actions(actions: Mapping[str, Any], io: IoSpec) -> np.ndarray:
 
     Returns:
         Finite float32 action chunk of shape (1, horizon, action_dim).
+
+    Raises:
+        ValueError: If returned action keys differ from *io*, or shapes/values are invalid.
     """
-    return pack_action_chunk(actions, io, strict_finite=True)
+    if set(actions) != set(io.action):
+        msg = "Worker returned action keys that differ from the package mapping."
+        raise ValueError(msg)
+    try:
+        return pack_action_chunk(actions, io)
+    except ValueError as error:
+        if "horizons" in str(error):
+            raise
+        msg = f"Invalid action shape or values: {error}"
+        raise ValueError(msg) from error

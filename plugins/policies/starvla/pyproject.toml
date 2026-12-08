@@ -34,9 +34,7 @@ packages = ["src/physicalai_starvla_policy_plugin"]
 include = ["/README.md", "/pyproject.toml", "/configs/**", "/src/physicalai_starvla_policy_plugin/**", "/tests/**"]
 
 [tool.uv.sources]
-# shortcut: n3puiol/physicalai fork (feat/isolate-plugin-defaults: isolate Wave 1 helpers & LoadPlan);
-# move to an openvinotoolkit/physicalai rev before merging.
-physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "fd78ac524855e7d0e735170bac0b8f0f947f481b" }
+physicalai = { git = "https://github.com/openvinotoolkit/physicalai.git", rev = "9a1420d7e36d55ee5262c542860fd617e558e8b1" }
 # Keep the optional train extra on this checkout's Runtime source.
 physicalai-train = { path = "../../../library", editable = true }
 
@@ -48,7 +46,7 @@ extend-exclude = ["src/physicalai_starvla_policy_plugin/_worker/remote_code/fast
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["undocumented-public-function", "assert", "magic-value-comparison", "import-private-name", "private-member-access"]
-"src/physicalai_starvla_policy_plugin/_worker/*.py" = ["implicit-namespace-package", "print", "import-outside-top-level"]
+"src/physicalai_starvla_policy_plugin/_worker/*.py" = ["print", "import-outside-top-level"]
 # Upstream exposes no public callbacks; hooks wrap its pinned trainer methods.
 "src/physicalai_starvla_policy_plugin/_worker/starvla_train_worker.py" = ["private-member-access"]
 # Converts untyped upstream torch/StarVLA objects and reads their private normalizer and wrapper state.

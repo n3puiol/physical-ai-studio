@@ -11,7 +11,7 @@ import pytest
 from physicalai.inference.manifest import Manifest
 
 from physicalai_starvla_policy_plugin import environments
-from physicalai_starvla_policy_plugin._worker.starvla_worker_common import FAST_TOKENIZER_FILES, trained_with_state
+from physicalai_starvla_policy_plugin.models import FAST_TOKENIZER_FILES, trained_with_state
 from physicalai_starvla_policy_plugin.package import (
     ARTIFACT,
     BACKBONE_DIR,
@@ -27,6 +27,7 @@ def test_package_roundtrip(package: Path, io: IoSpec) -> None:
     # The fixture run was trained without proprioceptive state (StarVLA's default), so the package maps none.
     assert IoSpec.from_dict(descriptor["io"]) == replace(io, state={})
     assert Manifest.load(package / "manifest.json").model.artifacts == {"starvla": ARTIFACT}
+    assert "callbacks" not in json.loads((package / "manifest.json").read_text())["model"]
     assert (package / ARTIFACT / BACKBONE_DIR / "tokenizer.json").is_file()
     assert not list(package.rglob("*.py"))
 

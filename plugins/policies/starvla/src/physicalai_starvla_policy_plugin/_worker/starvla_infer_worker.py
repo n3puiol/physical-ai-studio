@@ -6,15 +6,10 @@
 from __future__ import annotations
 
 import random
-import sys
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-# Isolated workers run without their folder on sys.path; the sibling modules live there.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 from starvla_worker_common import (
     WORLD_MODELS,
     restore_qwen3_vl_hidden_states,

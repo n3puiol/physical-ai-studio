@@ -12,7 +12,7 @@ import numpy as np
 from physicalai.inference.adapters.base import RuntimeAdapter
 from physicalai.inference.adapters.registry import adapter_registry
 
-from ._worker import starvla_openvino_pipeline as pipeline
+from . import openvino_pipeline as pipeline
 from .openvino_package import BACKEND, load_openvino_descriptor
 from .package import IoSpec, flatten_actions, to_observation
 

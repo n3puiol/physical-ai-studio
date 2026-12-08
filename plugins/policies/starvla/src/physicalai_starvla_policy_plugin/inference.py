@@ -8,10 +8,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from physicalai.inference.adapters.registry import AdapterRegistry
+    from physicalai.inference.adapters.registry import RuntimeAdapterRegistry
 
 
-def register(registry: AdapterRegistry) -> None:
+def register(registry: RuntimeAdapterRegistry) -> None:
     """Install the lazy Runtime adapter entry point."""
     registry.register_lazy_module("starvla", "physicalai_starvla_policy_plugin.runtime", extensions=(".starvla",))
     registry.register_lazy_module(

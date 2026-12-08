@@ -879,7 +879,7 @@ never has a state input; the numpy pipeline writes the same text, and its token 
 validation below.
 
 The checkpoint, backbone weights and Python code are not included. Numpy glue
-(`_worker/starvla_openvino_pipeline.py`) reproduces the Qwen3-VL image preprocessing, chat prompt,
+(`openvino_pipeline.py`) reproduces the Qwen3-VL image preprocessing, chat prompt,
 multimodal RoPE ids, image-token scatter and StarVLA's normalization. The preprocessing includes the
 processor's resize to the patch grid, which enlarges cameras below 256×256 (224-pixel frames become
 256×256): a numpy port of torchvision's antialiased uint8 bicubic, equal to it bit for bit on x86

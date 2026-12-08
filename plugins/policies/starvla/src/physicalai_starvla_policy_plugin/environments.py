@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 from physicalai.isolate import BundledProject, Environment, SyncProfile
 
-from ._worker.starvla_worker_common import (
+from .models import (
     BACKBONES,
     DEFAULT_BACKBONE,
     OPENVINO_EXPORT_POLICIES,

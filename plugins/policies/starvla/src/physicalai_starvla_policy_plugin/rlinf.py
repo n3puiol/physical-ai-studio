@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import environments
-from ._worker.starvla_worker_common import DEFAULT_BACKBONE
+from .models import DEFAULT_BACKBONE
 from .package import RUN_INFO, copy_config, framework_from_config, parse_config_overrides
 
 if TYPE_CHECKING:

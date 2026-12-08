@@ -20,9 +20,14 @@ import pytest
 from physicalai.engine import write_manifest
 from physicalai.inference import InferenceModel
 
-from physicalai_starvla_policy_plugin import engine, environments, openvino_package, openvino_runtime
-from physicalai_starvla_policy_plugin._worker import starvla_openvino_pipeline as pipeline
-from physicalai_starvla_policy_plugin.package import ARTIFACT, RESET_CALLBACK, IoSpec
+from physicalai_starvla_policy_plugin import (
+    engine,
+    environments,
+    openvino_package,
+    openvino_runtime,
+)
+from physicalai_starvla_policy_plugin import openvino_pipeline as pipeline
+from physicalai_starvla_policy_plugin.package import ARTIFACT, IoSpec
 
 VOCAB = {"[UNK]": 0, "<vs>": 1, "<img>": 2, "<ve>": 3, "pick": 4, "up": 5, "go": 6, "<q>": 7, "STATE": 8, "ACTION": 9}
 
@@ -133,8 +138,8 @@ def test_bfloat16_embeddings_are_exact(tmp_path: Path) -> None:
 
 
 def test_export_image_size_is_only_read_once_resolved(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(sys, "path", list(sys.path))  # The worker puts its own folder on sys.path.
-    worker = importlib.import_module("physicalai_starvla_policy_plugin._worker.starvla_openvino_export")
+    monkeypatch.syspath_prepend(str(environments.WORKER_DIR))
+    worker = importlib.import_module("starvla_openvino_export")
 
     export = worker.Export(tmp_path, tmp_path / "out", "fp16", image_size=None)
     with pytest.raises(worker.ExportError, match="image size"):
@@ -251,7 +256,6 @@ def _write_ov_manifest(package: Path, policy: str) -> None:
         backend=openvino_package.BACKEND,
         artifact=openvino_package.OPENVINO_ARTIFACT,
         created_by="physicalai-starvla-policy-plugin",
-        callbacks=(RESET_CALLBACK,),
     )
 
 
@@ -397,6 +401,7 @@ def test_openvino_export_keeps_only_graphs_and_records_provenance(
     assert kwargs["extra_env"]["TRANSFORMERS_OFFLINE"] == "1"
     manifest = json.loads((output / "manifest.json").read_text())
     assert manifest["model"]["artifacts"] == {"starvla_openvino": "policy.starvla_ov"}
+    assert "callbacks" not in manifest["model"]
     artifact = output / openvino_package.OPENVINO_ARTIFACT
     saved = json.loads((artifact / "package.json").read_text())
     assert saved["export_environment"] == environments.QWENGR00T_OPENVINO.provenance()
