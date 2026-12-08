@@ -66,7 +66,10 @@ def test_export_accepts_in_tree_checkpoints_last_symlink_and_rejects_escape(tmp_
     package_dir = tmp_path / "package"
     exported = LeRobotEngine.export(run_dir, output_path=package_dir)
     assert exported == package_dir.resolve()
-    assert (package_dir / "manifest.json").is_file()
+    manifest_path = package_dir / "manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "callbacks" not in manifest["model"]
     assert (package_dir / "act.lerobot" / "pretrained_model" / "config.json").is_file()
 
     # An escaping checkpoints/last symlink must still be rejected.

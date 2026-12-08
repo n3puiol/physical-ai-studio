@@ -86,7 +86,6 @@ def run_job(
     project: str | Path | None = None,
     expected_version: str | Version | None = None,
     extra_env: Mapping[str, str] | None = None,
-    support_paths: Sequence[str | os.PathLike[str] | Traversable] = (),
 ) -> Any:  # ruff: ignore[any-type]  # Worker jobs return framework-defined structured values.
     """Run one handler method inside *env* through ``physicalai.isolate.Worker``.
 
@@ -102,12 +101,9 @@ def run_job(
         TrainingCancelledError: If *hooks* requested cancellation.
         RuntimeError: If the worker handler raised an exception.
     """
-    target = _resolve_target(env, accelerator, interpreter, project)
-    variables = dict(os.environ)
-    if extra_env:
-        variables.update(extra_env)
+    overrides = dict(extra_env or {})
     if device is not None:
-        variables["PHYSICALAI_WORKER_DEVICE"] = device
+        overrides["PHYSICALAI_WORKER_DEVICE"] = device
 
     supported = supported_versions(env)
     version_check = _version_predicate(supported) if supported is not None else None
@@ -124,15 +120,15 @@ def run_job(
             if hooks is not None:
                 hooks.on_step(step, data.get("total"), dict(data.get("metrics", {})))
 
-    with isolate.Worker(
-        target,
+    with env.worker(
         entrypoint,
         handler=handler,
-        package=env.package,
+        accelerator=accelerator,
+        interpreter=interpreter,
+        project=project,
+        extra_env=overrides or None,
         expected_version=required,
         supported_versions=version_check,
-        env=variables,
-        support_paths=support_paths,
         capture_stderr=True,
         log_label=f"{framework} worker",
     ) as worker:
@@ -165,7 +161,6 @@ def run_worker(
     project: str | Path | None = None,
     expected_version: str | Version | None = None,
     extra_env: Mapping[str, str] | None = None,
-    support_paths: Sequence[str | os.PathLike[str] | Traversable] = (),
 ) -> Run:
     """Run a training worker method inside *env* and wrap its result into a :class:`Run`.
 
@@ -185,7 +180,6 @@ def run_worker(
         project=project,
         expected_version=expected_version,
         extra_env=extra_env,
-        support_paths=support_paths,
     )
     framework = env.owner or env.name or "engine"
     if not isinstance(result, dict):
@@ -209,7 +203,6 @@ def run_cli(
     interpreter: str | Path | None = None,
     project: str | Path | None = None,
     extra_env: Mapping[str, str] | None = None,
-    support_paths: Sequence[str | os.PathLike[str] | Traversable] = (),
 ) -> int:
     """Run a native command or worker handler with inherited terminal streams.
 
@@ -231,7 +224,6 @@ def run_cli(
         handler=handler,
         kwargs=call_kwargs,
         env=variables,
-        support_paths=support_paths,
     )
 
 

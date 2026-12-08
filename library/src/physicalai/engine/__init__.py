@@ -62,8 +62,6 @@ from ._runner import (
 )
 from ._types import Capabilities, Enablement, Run, TrainHooks, TrainingCancelledError
 
-ENGINE_WORKER_KIT: Path = Path(__file__).resolve().with_name("_worker_kit")
-
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from typing import Any
@@ -364,7 +362,6 @@ class TrainingEngine(Engine):
 
 
 __all__ = [
-    "ENGINE_WORKER_KIT",
     "BundledPatches",
     "BundledProject",
     "Capabilities",

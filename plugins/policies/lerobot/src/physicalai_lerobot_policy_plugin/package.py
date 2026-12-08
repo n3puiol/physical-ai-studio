@@ -19,7 +19,6 @@ if TYPE_CHECKING:
     from physicalai.engine import Run
 
 _POLICY_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
-_RESET_CALLBACK = "physicalai_lerobot_policy_plugin.runtime.LeRobotResetCallback"
 
 
 def package_lerobot_checkpoint(source: Run | str | Path, output_dir: Path) -> Path:
@@ -47,7 +46,6 @@ def package_lerobot_checkpoint(source: Run | str | Path, output_dir: Path) -> Pa
         backend="lerobot",
         artifact=f"{policy_name}.lerobot",
         created_by="physicalai-lerobot-policy-plugin",
-        callbacks=(_RESET_CALLBACK,),
         sources=(native_dir,),
     ) as artifact_dir:
         copy_files(native_dir, artifact_dir / "pretrained_model")
