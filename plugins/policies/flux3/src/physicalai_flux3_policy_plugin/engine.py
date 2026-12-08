@@ -43,7 +43,12 @@ RECIPE = _PACKAGE / "recipes" / "so101.json"
 BASE_MODEL = "black-forest-labs/flux-3-action-base"
 # Upstream's LR phases (frozen trunk, trunk warmup, heads warmup) are sized for 30k steps; shorter runs
 # scale them as upstream's docs do for 3000 steps (200 / 600 / 200), or the trunk never unfreezes.
-_SCHEDULE = {"frozen_steps": (1000, 15), "trunk_warmup_steps": (2000, 5), "heads_warmup_steps": (1000, 15)}
+# Tuple entries are (floor, cap, divisor); upstream requires positive warmup steps (frozen_steps may be 0).
+_SCHEDULE = {
+    "frozen_steps": (0, 1000, 15),
+    "trunk_warmup_steps": (1, 2000, 5),
+    "heads_warmup_steps": (1, 1000, 15),
+}
 
 # Upstream publishes CUDA 12.8 Torch only, and NATTEN wheels are built per Torch/CUDA pair.
 ENV = Environment(
@@ -237,7 +242,9 @@ def recipe_request(argv: Sequence[str]) -> dict[str, Any]:
         ]
     if args.max_steps is not None:
         overrides.append(f"steps={args.max_steps}")
-        overrides += [f"{name}={min(cap, args.max_steps // div)}" for name, (cap, div) in _SCHEDULE.items()]
+        overrides += [
+            f"{name}={max(floor, min(cap, args.max_steps // div))}" for name, (floor, cap, div) in _SCHEDULE.items()
+        ]
     if args.save_steps is not None:
         overrides.append(f"checkpoint_every={args.save_steps}")
     if args.save_total_limit is not None:

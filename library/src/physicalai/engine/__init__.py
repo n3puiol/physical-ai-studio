@@ -57,13 +57,10 @@ from ._runner import (
     record_run,
     run_cli,
     run_job,
-    run_subprocess_job,
     run_worker,
     visible_devices,
 )
 from ._types import Capabilities, Enablement, Run, TrainHooks, TrainingCancelledError
-
-ENGINE_WORKER_KIT: Path = Path(__file__).resolve().with_name("_worker_kit")
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -365,7 +362,6 @@ class TrainingEngine(Engine):
 
 
 __all__ = [
-    "ENGINE_WORKER_KIT",
     "BundledPatches",
     "BundledProject",
     "Capabilities",
@@ -401,7 +397,6 @@ __all__ = [
     "resolve_worker_device",
     "run_cli",
     "run_job",
-    "run_subprocess_job",
     "run_worker",
     "runtime_package",
     "settings_to_flags",

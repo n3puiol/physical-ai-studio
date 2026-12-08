@@ -87,6 +87,14 @@ def test_recipe_command_line_matches_the_gr00t_one(tmp_path: Path) -> None:
     assert overrides[-1] == "steps=7"  # the user's own overrides win
 
 
+def test_recipe_clamps_warmup_steps_positive_for_small_runs(tmp_path: Path) -> None:
+    request = engine.recipe_request([
+        "--dataset-path", str(tmp_path), "--output-dir", str(tmp_path / "run"),
+        "--camera", "wrist=observation.images.wrist", "--max-steps", "2",
+    ])  # fmt: skip
+    assert {"steps=2", "frozen_steps=0", "trunk_warmup_steps=1", "heads_warmup_steps=1"} <= set(request["overrides"])
+
+
 def test_recipe_reads_a_local_base_model_folder(tmp_path: Path) -> None:
     request = engine.recipe_request([
         "--dataset-path", str(tmp_path), "--output-dir", str(tmp_path / "run"),
