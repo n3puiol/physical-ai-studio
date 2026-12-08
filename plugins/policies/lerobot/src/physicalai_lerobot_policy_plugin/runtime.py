@@ -8,18 +8,16 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import torch
 from physicalai.inference.adapters.base import RuntimeAdapter
 from physicalai.inference.adapters.registry import adapter_registry
 from physicalai.inference.callbacks.base import Callback
+from physicalai.inference.utils import contained_path
 
 from .policy_support import require_supported_policy, validate_processor_configs
-
-if TYPE_CHECKING:
-    from physicalai.inference.model import InferenceModel
 
 _IMAGE_RANK_2 = 2
 _IMAGE_RANK_3 = 3
@@ -59,8 +57,7 @@ class LeRobotRuntimeAdapter(RuntimeAdapter):
             model_path: Runtime's LeRobot artifact directory.
 
         Raises:
-            FileNotFoundError: If the artifact, native config, or a processor file is missing.
-            ValueError: If the policy type is not supported or a processor config is unsafe.
+            FileNotFoundError: If the artifact directory is missing.
         """
         model_path = Path(model_path).expanduser()
         if not model_path.is_dir():
@@ -175,17 +172,14 @@ def _native_model_directory(artifact_path: Path) -> Path:
         FileNotFoundError: If the native model config is missing.
         ValueError: If the model path escapes the artifact directory.
     """
-    artifact_parent = artifact_path.parent.resolve(strict=True)
-    artifact_root = artifact_path.resolve(strict=True)
-    if not artifact_root.is_relative_to(artifact_parent):
-        msg = "LeRobot artifact directory escapes its Runtime export directory."
-        raise ValueError(msg)
-    nested = artifact_path / "pretrained_model"
-    native_dir = nested.resolve(strict=True) if nested.is_dir() else artifact_root
-    if not native_dir.is_relative_to(artifact_root):
-        msg = "LeRobot pretrained_model directory escapes its Runtime artifact folder."
-        raise ValueError(msg)
-    if not native_dir.is_dir() or not (native_dir / "config.json").is_file():
+    artifact_root = contained_path(artifact_path.parent, artifact_path.name, kind="dir")
+    nested = artifact_root / "pretrained_model"
+    native_dir = (
+        contained_path(artifact_root, "pretrained_model", kind="dir")
+        if nested.exists() or nested.is_symlink()
+        else artifact_root
+    )
+    if not (native_dir / "config.json").is_file():
         msg = f"LeRobot config.json not found in {native_dir}."
         raise FileNotFoundError(msg)
     if any(path.is_symlink() for path in native_dir.rglob("*")):
@@ -330,27 +324,6 @@ def _task_batch(value: object) -> object:
 
 
 class LeRobotResetCallback(Callback):
-    """Forward Runtime episode resets to LeRobot's stateful model and processors."""
+    """No-op compatibility callback for pre-#507 LeRobot manifests."""
 
-    def __init__(self) -> None:
-        """Create a callback that binds to the loaded LeRobot adapter."""
-        self._adapter: LeRobotRuntimeAdapter | None = None
-
-    def on_load(self, model: InferenceModel) -> None:
-        """Bind the callback to its loaded LeRobot adapter.
-
-        Args:
-            model: Runtime model after its adapter has loaded.
-
-        Raises:
-            TypeError: If the manifest callback is attached to another backend.
-        """
-        if model.backend != "lerobot" or not isinstance(model.adapter, LeRobotRuntimeAdapter):
-            msg = "LeRobot reset callback requires the lerobot Runtime adapter."
-            raise TypeError(msg)
-        self._adapter = model.adapter
-
-    def on_reset(self) -> None:
-        """Reset LeRobot state when Runtime starts a new episode."""
-        if self._adapter is not None:
-            self._adapter.reset()
+    # InferenceModel.reset() calls adapter.reset() directly since physicalai#507; keep as no-op to avoid double-reset.

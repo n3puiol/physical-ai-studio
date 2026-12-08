@@ -174,3 +174,54 @@ def test_unsafe_package_is_rejected_before_lerobot_loads_it(
 
     config_load.assert_not_called()
     get_policy_class.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "legacy_callback",
+    [False, True],
+    ids=["no-callbacks", "legacy-reset-callback"],
+)
+def test_inference_model_reset_calls_adapter_reset_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    legacy_callback: bool,
+) -> None:
+    """``InferenceModel.reset()`` calls ``adapter.reset()`` once even on legacy manifests with LeRobotResetCallback."""
+    from physicalai.inference.manifest import ComponentSpec, Manifest, ModelSpec, PolicySpec  # ruff: ignore[import-outside-top-level]
+    from physicalai.inference.model import InferenceModel  # ruff: ignore[import-outside-top-level]
+
+    package_dir = tmp_path / "package"
+    (package_dir / "act.lerobot").mkdir(parents=True)
+    callbacks = (
+        [ComponentSpec(class_path="physicalai_lerobot_policy_plugin.runtime.LeRobotResetCallback")]
+        if legacy_callback
+        else []
+    )
+    Manifest(
+        policy=PolicySpec(name="act"),
+        model=ModelSpec(artifacts={"lerobot": "act.lerobot"}, callbacks=callbacks),
+    ).save(package_dir / "manifest.json")
+
+    policy_reset = Mock()
+    pre_reset = Mock()
+    post_reset = Mock()
+
+    def fake_load(self: LeRobotRuntimeAdapter, model_path: Path | str) -> None:
+        del model_path
+        self._policy = Mock(reset=policy_reset)
+        self._preprocessor = Mock(reset=pre_reset)
+        self._postprocessor = Mock(reset=post_reset)
+
+    monkeypatch.setattr(LeRobotRuntimeAdapter, "load", fake_load)
+
+    model = InferenceModel(package_dir, device="cpu")
+    reset_spy = Mock(wraps=model.adapter.reset)
+    monkeypatch.setattr(model.adapter, "reset", reset_spy)
+
+    model.reset()
+
+    assert reset_spy.call_count == 1
+    assert policy_reset.call_count == 1
+    assert pre_reset.call_count == 1
+    assert post_reset.call_count == 1
