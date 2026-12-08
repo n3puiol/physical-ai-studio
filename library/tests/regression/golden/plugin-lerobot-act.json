@@ -31,12 +31,7 @@
     "model": {
       "artifacts": {
         "lerobot": "act.lerobot"
-      },
-      "callbacks": [
-        {
-          "class_path": "physicalai_lerobot_policy_plugin.runtime.LeRobotResetCallback"
-        }
-      ]
+      }
     },
     "policy": {
       "name": "act"

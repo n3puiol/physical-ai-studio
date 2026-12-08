@@ -254,12 +254,10 @@ explicit = false
 
 # PyTorch sources configuration
 [tool.uv.sources]
-# Runtime main, for `physicalai.isolate` with its cache API and external interpreters (openvinotoolkit/physicalai#479,
-# openvinotoolkit/physicalai#490) and the task_index preprocessor (openvinotoolkit/physicalai#477);
-# move to the PyPI release once one includes them.
-# shortcut: n3puiol/physicalai fork (feat/isolate-plugin-defaults: isolate Wave 1 helpers & LoadPlan);
-# move to an openvinotoolkit/physicalai rev before merging.
-physicalai = { git = "https://github.com/n3puiol/physicalai.git", rev = "fd78ac524855e7d0e735170bac0b8f0f947f481b" }
+# Runtime main, for `physicalai.isolate` unified worker & cache API (openvinotoolkit/physicalai#479,
+# #490, #541), shared inference utils (#540), RuntimeAdapter.reset() (#507), and the task_index
+# preprocessor (#477); move to the PyPI release once one includes them.
+physicalai = { git = "https://github.com/openvinotoolkit/physicalai.git", rev = "9a1420d7e36d55ee5262c542860fd617e558e8b1" }
 physicalai-lerobot-policy-plugin = { path = "../plugins/policies/lerobot", editable = true }
 physicalai-gr00t-policy-plugin = { path = "../plugins/policies/gr00t", editable = true }
 torchcodec = [
