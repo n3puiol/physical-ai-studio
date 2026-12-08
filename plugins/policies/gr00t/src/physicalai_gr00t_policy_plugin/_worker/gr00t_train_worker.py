@@ -27,11 +27,10 @@ import runpy
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import gr00t_lerobot_v3 as lerobot_v3
-from physicalai_hf_progress import install_hf_progress
-from physicalai_runtime_kit import guard_remote_code
-from physicalai_worker_utils import argv_context, patched, single_gpu
+from gr00t_worker_utils import guard_remote_code, install_hf_progress, single_gpu
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -94,11 +93,11 @@ def train(ctx: Any, argv: Sequence[str]) -> dict[str, str | None]:  # ruff: igno
 
     progress_trainer = install_hf_progress(experiment.Gr00tTrainer, ctx, callback_base=TrainerCallback, state=state)
     with contextlib.ExitStack() as stack:
-        stack.enter_context(patched(experiment, "run", run))
-        stack.enter_context(patched(experiment, "Gr00tTrainer", progress_trainer))
+        stack.enter_context(patch.object(experiment, "run", run))
+        stack.enter_context(patch.object(experiment, "Gr00tTrainer", progress_trainer))
         if backbone:
-            stack.enter_context(patched(AutoModel, "from_pretrained", from_pretrained))
-        stack.enter_context(argv_context([str(script), *(str(token) for token in argv)]))
+            stack.enter_context(patch.object(AutoModel, "from_pretrained", from_pretrained))
+        stack.enter_context(patch.object(sys, "argv", [str(script), *(str(token) for token in argv)]))
         runpy.run_path(str(script), run_name="__main__")
 
     if "output_dir" not in state:

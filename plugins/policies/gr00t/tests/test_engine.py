@@ -96,6 +96,7 @@ def test_training_runs_the_native_worker_through_core_and_records_provenance(
     assert calls[0]["env"] is engine.NATIVE
     assert calls[0]["entrypoint"] == environments.WORKER_DIR
     assert calls[0]["handler"] == "gr00t_train_worker"
+    assert "support_paths" not in calls[0]
     assert calls[0]["kwargs"]["argv"][:6] == [
         "--dataset-path",
         "/d",
@@ -130,6 +131,7 @@ def test_cli_delegates_to_run_cli_with_the_train_worker_handler(monkeypatch: pyt
     assert seen[0]["entrypoint"] == environments.WORKER_DIR
     assert seen[0]["handler"] == "gr00t_train_worker"
     assert seen[0]["interpreter"] is None
+    assert "support_paths" not in seen[0]
 
     assert Gr00tEngine.cli(["--max-steps", "1"], interpreter="/opt/py") == 3
     assert seen[1]["interpreter"] == "/opt/py"
@@ -174,6 +176,7 @@ def test_openvino_export_runs_job_directly_and_packages_its_record(
     assert calls[0]["entrypoint"] == environments.WORKER_DIR
     assert calls[0]["method"] == "export"
     assert calls[0]["handler"] == "gr00t_export_worker"
+    assert "support_paths" not in calls[0]
     assert calls[0]["kwargs"]["embodiment_tag"] == "LIBERO_PANDA"
     assert calls[0]["kwargs"]["dataset_path"] == str(dataset)
     assert descriptor["environment"] == environments.provenance(environments.OPENVINO)

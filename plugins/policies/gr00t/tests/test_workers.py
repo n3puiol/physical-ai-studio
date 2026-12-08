@@ -6,34 +6,29 @@
 from __future__ import annotations
 
 import importlib
+import subprocess  # ruff: ignore[suspicious-subprocess-import]  # Fixed interpreter import-isolation check.
 import sys
 import threading
-from importlib import resources
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
-from physicalai.engine import ENGINE_WORKER_KIT
-from physicalai.inference.adapters.isolated import RUNTIME_WORKER_KIT
 
 _WORKER_DIR = Path(__file__).resolve().parents[1] / "src" / "physicalai_gr00t_policy_plugin" / "_worker"
 
 
 @pytest.fixture
 def workers(monkeypatch: pytest.MonkeyPatch) -> dict[str, ModuleType]:
-    """Import worker modules the way ``isolate.Worker`` does (entrypoint ahead of support kits).
+    """Import worker modules the way ``isolate.Worker`` does from ``_worker/``.
 
     Returns:
         The imported worker modules by name.
     """
-    with resources.as_file(RUNTIME_WORKER_KIT) as runtime_kit_dir:
-        monkeypatch.syspath_prepend(str(ENGINE_WORKER_KIT))
-        monkeypatch.syspath_prepend(str(runtime_kit_dir))
-        monkeypatch.syspath_prepend(str(_WORKER_DIR))
-        names = ("gr00t_infer_worker", "gr00t_export_worker", "gr00t_train_worker")
-        return {name: importlib.import_module(name) for name in names}
+    monkeypatch.syspath_prepend(str(_WORKER_DIR))
+    names = ("gr00t_worker_utils", "gr00t_infer_worker", "gr00t_export_worker", "gr00t_train_worker")
+    return {name: importlib.import_module(name) for name in names}
 
 
 class _CancelledError(Exception):
@@ -58,6 +53,25 @@ class _FakeContext:
             raise _CancelledError(step)
 
 
+def test_worker_utils_has_no_physicalai_or_ml_top_level_imports() -> None:
+    script = f"""
+import sys
+sys.path.insert(0, {str(_WORKER_DIR)!r})
+before = set(sys.modules)
+import gr00t_worker_utils
+after = set(sys.modules) - before - {{"gr00t_worker_utils"}}
+forbidden = [m for m in after if m == "physicalai" or m.startswith(("physicalai.", "torch", "transformers", "numpy"))]
+assert not forbidden, forbidden
+"""
+    res = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  # Fixed interpreter command.
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+
+
 def test_remote_code_is_refused_after_hardening(workers: dict[str, ModuleType]) -> None:
     pytest.importorskip("transformers")
     dynamic = importlib.import_module("transformers.dynamic_module_utils")
@@ -69,7 +83,7 @@ def test_remote_code_is_refused_after_hardening(workers: dict[str, ModuleType]) 
         and "get_class_from_dynamic_module" in getattr(module, "__dict__", {})
     }
     try:
-        workers["gr00t_infer_worker"].guard_remote_code()
+        workers["gr00t_worker_utils"].guard_remote_code()
         with pytest.raises(RuntimeError, match="disabled by Physical AI"):
             dynamic.get_class_from_dynamic_module("x.Y", "repo")
         with pytest.raises(RuntimeError, match="disabled"):
@@ -79,9 +93,37 @@ def test_remote_code_is_refused_after_hardening(workers: dict[str, ModuleType]) 
             module.__dict__["get_class_from_dynamic_module"] = function
 
 
+def test_guard_remote_code_fails_closed_when_symbol_missing_or_not_callable(
+    workers: dict[str, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    utils = workers["gr00t_worker_utils"]
+
+    missing_mod = ModuleType("transformers.dynamic_module_utils")
+    monkeypatch.setitem(sys.modules, "transformers.dynamic_module_utils", missing_mod)
+    with pytest.raises(RuntimeError, match="is missing"):
+        utils.guard_remote_code()
+
+    non_callable_mod = ModuleType("transformers.dynamic_module_utils")
+    non_callable_mod.get_class_from_dynamic_module = "not-callable"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers.dynamic_module_utils", non_callable_mod)
+    with pytest.raises(RuntimeError, match="is not callable"):
+        utils.guard_remote_code()
+
+    # With a valid callable and allow resolver, trusted entries resolve and others fail closed.
+    valid_mod = ModuleType("transformers.dynamic_module_utils")
+    valid_mod.get_class_from_dynamic_module = lambda *_a, **_kw: "original"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers.dynamic_module_utils", valid_mod)
+    sentinel = object()
+    utils.guard_remote_code(allow=lambda ref, _path: sentinel if ref == "trusted.Cls" else None)
+    assert valid_mod.get_class_from_dynamic_module("trusted.Cls", "repo") is sentinel
+    with pytest.raises(RuntimeError, match="disabled by Physical AI"):
+        valid_mod.get_class_from_dynamic_module("untrusted.Cls", "repo")
+
+
 def test_seeded_noise_is_identical_across_call_styles_devices_and_dtypes(workers: dict[str, ModuleType]) -> None:
     torch = pytest.importorskip("torch")
-    seed_torch_rng = workers["gr00t_infer_worker"].seed_torch_rng
+    seed_torch_rng = workers["gr00t_worker_utils"].seed_torch_rng
     with seed_torch_rng(7, cpu_randn_only=True):
         native_style = torch.randn(size=(1, 4, 3), dtype=torch.bfloat16, device="cpu")
     with seed_torch_rng(7, cpu_randn_only=True):
@@ -91,6 +133,13 @@ def test_seeded_noise_is_identical_across_call_styles_devices_and_dtypes(workers
     assert native_style.dtype == torch.bfloat16
     torch.testing.assert_close(native_style.float(), openvino_style.bfloat16().float())
     assert not torch.equal(openvino_style, other_seed)
+
+    with seed_torch_rng(42, cpu_randn_only=False):
+        first_manual = torch.rand(4)
+    with seed_torch_rng(42, cpu_randn_only=False):
+        second_manual = torch.rand(4)
+    torch.testing.assert_close(first_manual, second_manual)
+
     with seed_torch_rng(None, cpu_randn_only=True):
         assert torch.randn(2).shape == (2,)
 
@@ -152,10 +201,12 @@ def test_inference_server_loads_predicts_and_resets_directly(
     assert info["model_action_horizon"] == 16
 
     output = server.predict(
-        video={"image": np.zeros((1, 4, 4, 3), dtype=np.uint8)},
+        video={"image": np.zeros((4, 4, 3), dtype=np.uint8)},
         state={"x": np.zeros((1, 1), dtype=np.float32)},
         task="pick",
     )
+    assert seen_observations[0]["video"]["image"].shape == (1, 1, 4, 4, 3)
+    assert seen_observations[0]["state"]["x"].shape == (1, 1, 1)
     assert seen_observations[0]["language"] == {"annotation.human.task_description": [["pick"]]}
     assert output["actions"]["x"].shape == (2, 1)
 
@@ -278,6 +329,38 @@ def test_training_progress_reports_steps_metrics_and_cancellation(workers: dict[
     assert [step for step, _, _ in ctx.events] == [1, 2, 3]
     assert control.should_training_stop is True
     assert state == {"global_step": 3, "cancelled_step": 3}
+
+
+def test_hf_progress_records_cancelled_step_when_cancel_arrives_before_on_log(
+    workers: dict[str, ModuleType],
+) -> None:
+    """Cancellation arriving between ``on_step_end`` and ``on_log`` must still set ``cancelled_step``."""
+
+    class Callback:
+        pass
+
+    class Trainer:
+        def __init__(self) -> None:
+            self.callbacks: list[Any] = []
+
+        def add_callback(self, callback: Any) -> None:  # ruff: ignore[any-type]
+            self.callbacks.append(callback)
+
+    ctx = _FakeContext(hosted=True)
+    state: dict[str, Any] = {}
+    trainer = workers["gr00t_worker_utils"].install_hf_progress(Trainer, ctx, callback_base=Callback, state=state)()
+    callback = trainer.callbacks[0]
+    control: Any = SimpleNamespace(should_training_stop=False)
+
+    callback.on_step_end(None, SimpleNamespace(global_step=4, max_steps=10), control)
+    assert control.should_training_stop is False
+    assert "cancelled_step" not in state
+
+    ctx.cancelled.set()
+    callback.on_log(None, SimpleNamespace(global_step=4, max_steps=10), control, logs={"loss": 0.25})
+    assert control.should_training_stop is True
+    assert state == {"global_step": 4, "cancelled_step": 4}
+    assert ctx.events == [(4, 10, {"loss": 0.25})]
 
 
 def test_train_worker_handles_hosted_and_direct_cli_modes(

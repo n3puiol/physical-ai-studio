@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from physicalai.engine import (
-    ENGINE_WORKER_KIT,
     Enablement,
     Environment,
     Run,
@@ -29,12 +28,22 @@ from physicalai.engine import (
     run_worker,
     visible_devices,
 )
-from physicalai.inference.adapters.isolated import RUNTIME_WORKER_KIT
 
 from . import environments
 from .config import Gr00tTrainConfig
-from .environments import FORMAT_NATIVE, FORMAT_OPENVINO, FRAMEWORK, NATIVE, OPENVINO, WORKER_DIR
-from .package import POLICY, RUN_INFO_NAME, IoSpec, write_native_package, write_openvino_package
+from .environments import NATIVE, OPENVINO, WORKER_DIR
+from .package import (
+    BACKEND as FRAMEWORK,
+)
+from .package import (
+    FORMAT_NATIVE,
+    FORMAT_OPENVINO,
+    POLICY,
+    RUN_INFO_NAME,
+    IoSpec,
+    write_native_package,
+    write_openvino_package,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -42,7 +51,6 @@ if TYPE_CHECKING:
     from .package import BinaryGripper
 
 BACKBONE_SOURCE_ENV = "PHYSICALAI_GR00T_BACKBONE_SOURCE"
-_WORKER_SUPPORT = (RUNTIME_WORKER_KIT, ENGINE_WORKER_KIT)
 
 OPENVINO_ENABLEMENT = Enablement(
     name=OPENVINO.name or "robotics-ai-suite-openvino",
@@ -112,7 +120,6 @@ class Gr00tEngine(TrainingEngine):
             interpreter=self._interpreter,
             project=self._project,
             extra_env=variables,
-            support_paths=_WORKER_SUPPORT,
         )
         if run.checkpoint is not None and (run.checkpoint / RUN_INFO_NAME).is_file():
             record_run(run.checkpoint, {"environment": environments.provenance(NATIVE)}, filename=RUN_INFO_NAME)
@@ -132,7 +139,6 @@ class Gr00tEngine(TrainingEngine):
             handler="gr00t_train_worker",
             accelerator="cuda",
             interpreter=interpreter,
-            support_paths=_WORKER_SUPPORT,
         )
 
     @classmethod
@@ -281,7 +287,6 @@ class Gr00tEngine(TrainingEngine):
                 accelerator="cpu",
                 interpreter=interpreter,
                 project=project,
-                support_paths=_WORKER_SUPPORT,
             )
 
         return write_openvino_package(

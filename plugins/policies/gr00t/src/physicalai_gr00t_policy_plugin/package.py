@@ -39,7 +39,6 @@ RUN_INFO_NAME = "physicalai_run.json"
 FORMAT_NATIVE = "native"
 FORMAT_OPENVINO = "openvino"
 _FORMAT_VERSION = 1
-_RESET_CALLBACK = "physicalai_gr00t_policy_plugin.runtime.Gr00tResetCallback"
 _NATIVE_FILES = (
     "config.json",
     "model.safetensors.index.json",
@@ -254,7 +253,6 @@ def _write_package(
         backend=BACKEND,
         artifact=ARTIFACT_NAME,
         created_by="physicalai-gr00t-policy-plugin",
-        callbacks=(_RESET_CALLBACK,),
         postprocessors=postprocessors,
         sources=sources,
     ) as artifact:

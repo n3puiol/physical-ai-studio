@@ -16,10 +16,10 @@ import math
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import gr00t_lerobot_v3 as lerobot_v3
-from physicalai_runtime_kit import guard_remote_code
-from physicalai_worker_utils import patched
+from gr00t_worker_utils import guard_remote_code
 
 
 def export(
@@ -60,7 +60,7 @@ def export(
         captured["verification"] = metrics
         return metrics
 
-    with patched(exporter, "verify_openvino_single_ov", verify):
+    with patch.object(exporter, "verify_openvino_single_ov", verify):
         config = exporter.ExportConfig(
             model_path=model_path,
             dataset_path=dataset_path,

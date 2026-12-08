@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from physicalai_runtime_kit import guard_remote_code, seed_torch_rng
+from gr00t_worker_utils import guard_remote_code, seed_torch_rng
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -116,7 +116,7 @@ class InferenceServer:
             msg = "Load a GR00T package before predicting."
             raise RuntimeError(msg)
         observation = {
-            "video": {key: value[np.newaxis] for key, value in video.items()},
+            "video": {key: value[np.newaxis, np.newaxis] for key, value in video.items()},
             "state": {key: value[np.newaxis].astype(np.float32) for key, value in state.items()},
             "language": {self.policy.language_key: [[str(task)]]},
         }

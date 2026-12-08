@@ -4,9 +4,8 @@
 """Runtime adapter for GR00T packages, backed by an isolated worker process.
 
 GR00T cannot be imported in the Runtime process because its pinned
-dependencies conflict with Runtime's. The adapter subclasses
-:class:`~physicalai.inference.adapters.isolated.IsolatedRuntimeAdapter`,
-converts Runtime observations into GR00T modality arrays, sends them over
+dependencies conflict with Runtime's. The adapter converts Runtime
+observations into GR00T modality arrays, sends them over
 ``physicalai.isolate``'s pickle-free ``PAI1`` channel to a worker in the
 package's pinned environment, and flattens the returned action chunk.
 """
@@ -16,39 +15,42 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from importlib import resources  # nosemgrep  # Python 3.10+ only.
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
-from physicalai.inference.adapters.isolated import (
-    RUNTIME_WORKER_KIT,
-    IsolatedRuntimeAdapter,
-    LoadPlan,
-    ResetCallback,
-)
+from physicalai import isolate
+from physicalai.inference.adapters.base import RuntimeAdapter
 from physicalai.inference.adapters.registry import adapter_registry
+from physicalai.inference.callbacks.base import Callback
+from physicalai.inference.utils import pack_action_chunk, split_observation
 
 from . import environments
 from .package import ARTIFACT_SUFFIX, BACKEND, FORMAT_OPENVINO, IoSpec, load_descriptor
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from importlib.resources.abc import Traversable  # nosemgrep  # Python 3.10+ only.
+    from types import TracebackType
+
+    import numpy as np
 
 logger = logging.getLogger(__name__)
 
 _CACHE_ENV = "PHYSICALAI_GR00T_CACHE"
+_KNOWN_ACCELERATORS = frozenset({"cpu", "cuda", "cu128", "cu132", "xpu"})
+
+
+def _device_accelerator(device: str) -> str:
+    base = device.split(":", 1)[0].strip().lower()
+    return base if base in _KNOWN_ACCELERATORS else "auto"
 
 
 @adapter_registry.register(BACKEND, extensions=(ARTIFACT_SUFFIX,))
-class Gr00tRuntimeAdapter(IsolatedRuntimeAdapter):
+class Gr00tRuntimeAdapter(RuntimeAdapter):
     """Run native or OpenVINO GR00T packages through a pinned worker process."""
 
-    entrypoint: ClassVar[str | os.PathLike[str] | Traversable] = resources.files(__package__) / "_worker"
-    handler: ClassVar[str | None] = "gr00t_infer_worker:InferenceServer"
-    support_paths: ClassVar[tuple[str | os.PathLike[str] | Traversable, ...]] = (RUNTIME_WORKER_KIT,)
-    video_batch_axis: ClassVar[bool] = True
-    single_camera_fallback: ClassVar[bool] = True
+    entrypoint: ClassVar[str | os.PathLike[str] | Traversable] = environments.WORKER_DIR
+    handler: ClassVar[str] = "gr00t_infer_worker:InferenceServer"
 
     def __init__(
         self,
@@ -79,27 +81,46 @@ class Gr00tRuntimeAdapter(IsolatedRuntimeAdapter):
             offline: Forward ``offline=True`` to ``Environment.prepare()``.
             **kwargs: Additional Runtime options.
         """
-        super().__init__(
-            device=device,
-            interpreter=interpreter,
-            project=project,
-            seed=seed,
-            offline=offline,
-            **kwargs,
-        )
+        super().__init__(device, **kwargs)
+        self._interpreter: str | Path | None = interpreter
+        self._project: str | Path | None = project
+        self._seed: int | None = seed
         self._static_shape = static_shape
         self._cache_dir = cache_dir
+        self._offline = offline
+        self._worker: isolate.Worker | None = None
+        self.model_path: Path | None = None
+        self.descriptor: dict[str, Any] | None = None
+        self.io: IoSpec | None = None
+        self._calls: int = 0
 
-    def prepare_load(self, artifact: Path) -> LoadPlan:
-        """Validate descriptor, resolve environment, and build worker load kwargs in one pass.
+    def __enter__(self) -> Self:
+        """Enter context manager returning this adapter.
 
         Returns:
-            Single-pass :class:`LoadPlan` for *artifact*.
+            This adapter instance.
+        """
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the active worker when exiting a context manager."""
+        del exc_type, exc_value, traceback
+        self.close()
+
+    def load(self, model_path: Path | str) -> None:
+        """Validate the package, start its pinned worker, load the policy, and swap atomically.
 
         Raises:
-            ValueError: If an external interpreter is configured without a GR00T checkout.
+            ValueError: If the package descriptor or modalities are invalid, its environment
+                does not match the installed plugin, or an external interpreter is missing
+                its GR00T checkout.
         """
-        resolved = artifact.expanduser().resolve(strict=True)
+        resolved = Path(model_path).expanduser().resolve(strict=True)
         descriptor = load_descriptor(resolved)
         if descriptor.get("backbone_override"):
             logger.warning(
@@ -114,30 +135,111 @@ class Gr00tRuntimeAdapter(IsolatedRuntimeAdapter):
                 f"used by {self._interpreter}."
             )
             raise ValueError(msg)
-        return LoadPlan(
-            env=env,
-            load_kwargs={
-                "format": descriptor["format"],
-                "path": str(resolved / descriptor["model_dir"]),
-                "embodiment_tag": descriptor["embodiment_tag"],
-                "device": self.device,
-                "static_shape": self._static_shape,
-                "cache_dir": (str(self._openvino_cache(resolved)) if descriptor["format"] == FORMAT_OPENVINO else None),
-            },
-            descriptor=descriptor,
-            io=io,
-        )
+        if self._interpreter is not None:
+            logger.warning(
+                "Using external interpreter %s; skipping uv.lock verification for environment %r.",
+                self._interpreter,
+                env.name or "default",
+            )
 
-    def validate_loaded(self, plan: LoadPlan, info: Any) -> None:  # ruff: ignore[any-type, no-self-use]  # Worker load metadata dict.
-        """Validate loaded model modalities before the base adapter swaps the worker in."""
-        if plan.io is not None:
-            _check_modalities(plan.io, info)
+        worker = env.worker(
+            self.entrypoint,
+            handler=self.handler,
+            accelerator=_device_accelerator(self.device),
+            interpreter=self._interpreter,
+            project=self._project,
+            offline=self._offline,
+            capture_stderr=True,
+            log_label=type(self).__name__,
+        )
+        try:
+            load_info = self._invoke_worker(
+                worker,
+                "load",
+                format=descriptor["format"],
+                path=str(resolved / descriptor["model_dir"]),
+                embodiment_tag=descriptor["embodiment_tag"],
+                device=self.device,
+                static_shape=self._static_shape,
+                cache_dir=(str(self._openvino_cache(resolved)) if descriptor["format"] == FORMAT_OPENVINO else None),
+            )
+            _check_modalities(io, load_info)
+        except BaseException:
+            worker.close()
+            raise
+
+        previous = self._worker
+        self._worker = worker
+        self.model_path = resolved
+        self.model = load_info
+        self.descriptor = descriptor
+        self.io = io
+        self._calls = 0
+        if previous is not None and previous is not worker:
+            previous.close()
+
         logger.info(
             "Loaded %s GR00T package on %s in %.1fs.",
-            plan.descriptor["format"],
-            info.get("device"),
-            info.get("load_seconds", 0.0),
+            descriptor["format"],
+            load_info.get("device"),
+            load_info.get("load_seconds", 0.0),
         )
+
+    def predict(self, inputs: dict[str, Any]) -> dict[str, np.ndarray]:
+        """Run one action-chunk prediction in the active isolated worker.
+
+        Returns:
+            Dictionary containing the packed ``action`` chunk.
+
+        Raises:
+            RuntimeError: If no worker is loaded or the worker fails.
+            TypeError: If the worker did not return a mapping with ``"actions"``.
+        """
+        if self._worker is None or self._worker.closed or self.io is None:
+            msg = f"{type(self).__name__} is not loaded. Call load() first."
+            raise RuntimeError(msg)
+        kwargs = split_observation(inputs, self.io)
+        if self._seed is not None:
+            kwargs["seed"] = self._seed + self._calls
+        result = self._invoke_worker(self._worker, "predict", **kwargs)
+        if not isinstance(result, Mapping) or "actions" not in result:
+            msg = f"GR00T worker predict() must return a mapping with 'actions', got {type(result).__name__}."
+            raise TypeError(msg)
+        action = pack_action_chunk(result["actions"], self.io)
+        self._calls += 1
+        return {"action": action}
+
+    def reset(self) -> None:
+        """Reset the deterministic seed counter and forward ``reset`` to the active worker."""
+        self._calls = 0
+        if self._worker is not None and not self._worker.closed:
+            self._invoke_worker(self._worker, "reset")
+
+    def close(self) -> None:
+        """Close the active worker if running (idempotent)."""
+        worker = self._worker
+        self._worker = None
+        self.model = None
+        self.model_path = None
+        self.descriptor = None
+        self.io = None
+        self._calls = 0
+        if worker is not None:
+            worker.close()
+
+    def default_device(self) -> str:  # ruff: ignore[no-self-use]  # RuntimeAdapter override.
+        """Return ``"auto"`` so device selection happens inside the isolated worker."""
+        return "auto"
+
+    @property
+    def input_names(self) -> list[str]:
+        """Empty list so ``InferenceModel`` passes full observations through."""
+        return []
+
+    @property
+    def output_names(self) -> list[str]:
+        """Default output tensor names."""
+        return ["action"]
 
     @property
     def model_info(self) -> dict[str, Any] | None:
@@ -158,13 +260,18 @@ class Gr00tRuntimeAdapter(IsolatedRuntimeAdapter):
         root = Path(configured).expanduser() if configured else cache_home / "physicalai" / "gr00t"
         return root / "openvino-cache" / key
 
+    def _invoke_worker(self, worker: isolate.Worker, method: str, /, **kwargs: Any) -> Any:  # ruff: ignore[any-type]
+        try:
+            return worker.call(method, **kwargs)
+        except isolate.WorkerError as exc:
+            msg = f"{type(self).__name__} worker failed in {method}(): {exc.error}: {exc.detail}"
+            raise RuntimeError(msg) from exc
 
-class Gr00tResetCallback(ResetCallback):
-    """Forward Runtime episode resets to the GR00T worker.
 
-    Kept under its historical class path so existing GR00T ``manifest.json``
-    files continue to load cleanly.
-    """
+class Gr00tResetCallback(Callback):
+    """No-op compatibility callback for pre-#507 GR00T manifests."""
+
+    # InferenceModel.reset() calls adapter.reset() directly since physicalai#507; keep as no-op to avoid double-reset.
 
 
 def _check_modalities(io: IoSpec, info: Mapping[str, Any]) -> None:

@@ -114,7 +114,7 @@ def test_native_package_copies_only_allowlisted_model_files(checkpoint: Path, da
     assert {"config.json", "model-00001-of-00001.safetensors", "processor/statistics.json"} <= set(copied)
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["model"]["artifacts"] == {"gr00t": package.ARTIFACT_NAME}
-    assert manifest["model"]["callbacks"][0]["class_path"].endswith("Gr00tResetCallback")
+    assert "callbacks" not in manifest["model"]
     assert not manifest["model"].get("postprocessors")  # Runtime runs the whole chunk and passes the gripper through.
     descriptor = package.load_descriptor(artifact)
     assert descriptor["format"] == package.FORMAT_NATIVE
@@ -230,6 +230,8 @@ def test_openvino_package_records_export_and_completes_processor_config(
         environment=OPENVINO,
     )
     artifact = output / package.ARTIFACT_NAME
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert "callbacks" not in manifest["model"]
     for name in ("processor_config.json", "statistics.json", "embodiment_id.json"):
         assert (artifact / "openvino" / "config" / name).is_file()
     descriptor = package.load_descriptor(artifact)

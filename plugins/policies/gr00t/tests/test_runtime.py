@@ -1,22 +1,24 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit and stand-in-process tests for the GR00T IsolatedRuntimeAdapter."""
+"""Unit and stand-in-process tests for the GR00T RuntimeAdapter."""
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import logging
 import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
-from physicalai.inference.adapters.isolated import IsolatedRuntimeAdapter, LoadPlan, ResetCallback
+from physicalai.inference.adapters.base import RuntimeAdapter
+from physicalai.inference.callbacks.base import Callback
+from physicalai.inference.manifest import ComponentSpec, Manifest, ModelSpec, PolicySpec
+from physicalai.inference.model import InferenceModel
 from physicalai.inference.utils import pack_action_chunk, split_observation
 from physicalai.isolate import Environment
 
@@ -123,29 +125,32 @@ def _write_artifact(
     return root
 
 
-def _standin_adapter_class(tmp_path: Path) -> type[runtime.Gr00tRuntimeAdapter]:
+def _standin_adapter_class(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> type[runtime.Gr00tRuntimeAdapter]:
     worker_dir = tmp_path / "standin_worker"
     worker_dir.mkdir(exist_ok=True)
     (worker_dir / "gr00t_infer_worker.py").write_text(_STANDIN_INFER_WORKER, encoding="utf-8")
 
+    real_match = environments.match_package_environment
+
+    def _match_without_gr00t_package(record: dict[str, Any]) -> Environment:
+        # Clear package verification only because the host test venv does not install `gr00t`.
+        env = real_match(record)
+        return Environment(
+            source=env.source,
+            profile=env.profile,
+            name=env.name,
+            owner=env.owner,
+            distribution=env.distribution,
+            package=None,
+        )
+
+    monkeypatch.setattr(environments, "match_package_environment", _match_without_gr00t_package)
+
     class _StandInAdapter(runtime.Gr00tRuntimeAdapter):
         entrypoint = worker_dir
-
-        def prepare_load(self, artifact: Path) -> LoadPlan:
-            # Clear package verification only because the host test venv does not install `gr00t`.
-            plan = super().prepare_load(artifact)
-            env = plan.env
-            return dataclasses.replace(
-                plan,
-                env=Environment(
-                    source=env.source,
-                    profile=env.profile,
-                    name=env.name,
-                    owner=env.owner,
-                    distribution=env.distribution,
-                    package=None,
-                ),
-            )
 
     return _StandInAdapter
 
@@ -161,13 +166,11 @@ def test_runtime_observations_become_gr00t_modalities() -> None:
             "task": ["stack the cups"],
         },
         SPEC,
-        video_batch_axis=True,
-        single_camera_fallback=True,
     )
-    assert observation["video"]["image"].shape == (1, 4, 5, 3)
-    np.testing.assert_array_equal(observation["video"]["image"][0], front)
+    assert observation["video"]["image"].shape == (4, 5, 3)
+    np.testing.assert_array_equal(observation["video"]["image"], front)
     assert observation["video"]["wrist_image"].dtype == np.uint8
-    assert observation["video"]["wrist_image"].shape == (1, 4, 5, 3)
+    assert observation["video"]["wrist_image"].shape == (4, 5, 3)
     assert int(observation["video"]["wrist_image"].max()) == 128
     np.testing.assert_allclose(observation["state"]["gripper"], [[0.2, 0.3]])
     assert observation["state"]["x"].dtype == np.float32
@@ -180,10 +183,9 @@ def test_a_single_camera_image_feeds_the_only_mapped_camera() -> None:
     observation = split_observation(
         {"images": front, "state": np.zeros((1, 3)), "task": ["t"]},
         spec,
-        video_batch_axis=True,
-        single_camera_fallback=True,
     )
-    np.testing.assert_array_equal(observation["video"]["image"], front)
+    assert observation["video"]["image"].shape == (4, 5, 3)
+    np.testing.assert_array_equal(observation["video"]["image"], front[0])
 
 
 @pytest.mark.parametrize(
@@ -203,13 +205,13 @@ def test_a_single_camera_image_feeds_the_only_mapped_camera() -> None:
                 "task": "t",
             },
             ValueError,
-            "needs 3",
+            "covering 3 values",
         ),
     ],
 )
 def test_incomplete_observations_are_rejected(inputs: dict, error: type[Exception], match: str) -> None:
     with pytest.raises(error, match=match):
-        split_observation(inputs, SPEC, video_batch_axis=True, single_camera_fallback=True)
+        split_observation(inputs, SPEC)
 
 
 def test_actions_are_flattened_by_their_modality_slices() -> None:
@@ -225,8 +227,8 @@ def test_actions_are_flattened_by_their_modality_slices() -> None:
 
 
 def test_adapter_declarations_and_load_guard() -> None:
-    assert issubclass(runtime.Gr00tRuntimeAdapter, IsolatedRuntimeAdapter)
-    assert issubclass(runtime.Gr00tResetCallback, ResetCallback)
+    assert issubclass(runtime.Gr00tRuntimeAdapter, RuntimeAdapter)
+    assert issubclass(runtime.Gr00tResetCallback, Callback)
     assert runtime.Gr00tRuntimeAdapter.entrypoint == environments.WORKER_DIR
     assert runtime.Gr00tRuntimeAdapter.handler == "gr00t_infer_worker:InferenceServer"
 
@@ -238,16 +240,21 @@ def test_adapter_declarations_and_load_guard() -> None:
         adapter.predict({})
 
 
-def test_standin_worker_lifecycle_seed_replay_and_reset_callback(
+def test_standin_worker_lifecycle_seed_replay_and_reset(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     artifact = _write_artifact(tmp_path / package.ARTIFACT_NAME)
     checkout = tmp_path / "checkout"
-    adapter_cls = _standin_adapter_class(tmp_path)
-    adapter = adapter_cls(interpreter=sys.executable, project=checkout, seed=10)
+    adapter_cls = _standin_adapter_class(tmp_path, monkeypatch)
 
-    try:
+    observation = {
+        "images": {"front": np.zeros((2, 2, 3), np.uint8), "wrist": np.zeros((2, 2, 3), np.uint8)},
+        "state": np.zeros(3, np.float32),
+        "task": "stack the cups",
+    }
+    with adapter_cls(interpreter=sys.executable, project=checkout, seed=10) as adapter:
         with caplog.at_level(logging.WARNING):
             adapter.load(artifact)
         assert "development backbone source" in caplog.text
@@ -259,16 +266,9 @@ def test_standin_worker_lifecycle_seed_replay_and_reset_callback(
         assert load_args["project"] == str(checkout)
         assert load_args["pgid"] != os.getpgid(0)
 
-        observation = {
-            "images": {"front": np.zeros((2, 2, 3), np.uint8), "wrist": np.zeros((2, 2, 3), np.uint8)},
-            "state": np.zeros(3, np.float32),
-            "task": "stack the cups",
-        }
         first = adapter.predict(observation)
         second = adapter.predict(observation)
-        callback = runtime.Gr00tResetCallback()
-        callback.on_load(SimpleNamespace(adapter=adapter))  # type: ignore[arg-type]
-        callback.on_reset()
+        adapter.reset()
         after_reset = adapter.predict(observation)
 
         assert first["action"].shape == (1, 2, 2)
@@ -281,17 +281,75 @@ def test_standin_worker_lifecycle_seed_replay_and_reset_callback(
         worker = adapter._worker
         assert worker is not None
         assert not worker.closed
-    finally:
-        adapter.close()
+
     assert worker.closed
     with pytest.raises(RuntimeError, match="not loaded"):
         adapter.predict(observation)
 
 
-def test_modality_mismatch_closes_worker_atomically(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "legacy_callback",
+    [False, True],
+    ids=["no-callbacks", "legacy-reset-callback"],
+)
+def test_inference_model_reset_calls_adapter_reset_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    legacy_callback: bool,
+) -> None:
+    """``InferenceModel.reset()`` calls ``adapter.reset()`` once even on legacy manifests with Gr00tResetCallback."""
+    package_dir = tmp_path / "package"
+    _write_artifact(package_dir / package.ARTIFACT_NAME)
+    callbacks = (
+        [ComponentSpec(class_path="physicalai_gr00t_policy_plugin.runtime.Gr00tResetCallback")]
+        if legacy_callback
+        else []
+    )
+    Manifest(
+        policy=PolicySpec(name=package.POLICY),
+        model=ModelSpec(artifacts={package.BACKEND: package.ARTIFACT_NAME}, callbacks=callbacks),
+    ).save(package_dir / "manifest.json")
+
+    worker_calls: list[str] = []
+
+    class _FakeWorker:
+        closed = False
+
+        @staticmethod
+        def call(method: str, **_kwargs: Any) -> None:  # ruff: ignore[any-type]
+            worker_calls.append(method)
+
+        @staticmethod
+        def close() -> None:
+            pass
+
+    def fake_load(self: runtime.Gr00tRuntimeAdapter, model_path: Path | str) -> None:
+        del model_path
+        self._worker = _FakeWorker()  # type: ignore[assignment]
+        self._calls = 3
+
+    monkeypatch.setattr(runtime.Gr00tRuntimeAdapter, "load", fake_load)
+
+    model = InferenceModel(package_dir, device="cpu")
+    reset_spy = Mock(wraps=model.adapter.reset)
+    monkeypatch.setattr(model.adapter, "reset", reset_spy)
+
+    model.reset()
+
+    assert reset_spy.call_count == 1
+    assert worker_calls == ["reset"]
+    assert isinstance(model.adapter, runtime.Gr00tRuntimeAdapter)
+    assert model.adapter._calls == 0
+
+
+def test_modality_mismatch_closes_worker_atomically(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     good = _write_artifact(tmp_path / "good.gr00t")
     bad = _write_artifact(tmp_path / "bad.gr00t", embodiment_tag="bad_modalities")
-    adapter_cls = _standin_adapter_class(tmp_path)
+    adapter_cls = _standin_adapter_class(tmp_path, monkeypatch)
 
     # First load failing leaves no active worker.
     fresh = adapter_cls(interpreter=sys.executable, project=tmp_path / "checkout")
@@ -301,8 +359,7 @@ def test_modality_mismatch_closes_worker_atomically(tmp_path: Path) -> None:
     assert fresh.descriptor is None
 
     # Failed reload preserves the previously loaded worker and descriptor.
-    loaded = adapter_cls(interpreter=sys.executable, project=tmp_path / "checkout")
-    try:
+    with adapter_cls(interpreter=sys.executable, project=tmp_path / "checkout") as loaded:
         loaded.load(good)
         previous_worker = loaded._worker
         with pytest.raises(ValueError, match="action keys"):
@@ -312,8 +369,6 @@ def test_modality_mismatch_closes_worker_atomically(tmp_path: Path) -> None:
         assert not previous_worker.closed
         assert loaded.descriptor is not None
         assert loaded.descriptor["embodiment_tag"] == "libero_sim"
-    finally:
-        loaded.close()
 
 
 def test_openvino_compile_cache_is_kept_outside_the_package(
@@ -322,10 +377,9 @@ def test_openvino_compile_cache_is_kept_outside_the_package(
 ) -> None:
     artifact = _write_artifact(tmp_path / package.ARTIFACT_NAME, fmt="openvino", backbone_override=False)
     monkeypatch.setenv("PHYSICALAI_GR00T_CACHE", str(tmp_path / "cache"))
-    adapter_cls = _standin_adapter_class(tmp_path)
+    adapter_cls = _standin_adapter_class(tmp_path, monkeypatch)
 
-    adapter = adapter_cls(interpreter=sys.executable, project=tmp_path / "checkout")
-    try:
+    with adapter_cls(interpreter=sys.executable, project=tmp_path / "checkout") as adapter:
         adapter.load(artifact)
         assert adapter.model_info is not None
         load_args = adapter.model_info["load_args"]
@@ -334,20 +388,15 @@ def test_openvino_compile_cache_is_kept_outside_the_package(
         assert cache_dir.is_relative_to(tmp_path / "cache" / "openvino-cache")
         assert not cache_dir.is_relative_to(artifact)
         assert adapter.is_openvino
-    finally:
-        adapter.close()
 
-    explicit = adapter_cls(
+    with adapter_cls(
         interpreter=sys.executable,
         project=tmp_path / "checkout",
         cache_dir=tmp_path / "explicit",
-    )
-    try:
+    ) as explicit:
         explicit.load(artifact)
         assert explicit.model_info is not None
         assert explicit.model_info["load_args"]["cache_dir"] == str(tmp_path / "explicit")
-    finally:
-        explicit.close()
 
 
 def test_packages_built_from_other_pins_are_refused_before_prepare(
