@@ -187,13 +187,8 @@ def _fast_tokenizer(config_yaml: Path) -> Path:
     Raises:
         ValueError: If the run's config does not name an absolute folder with the tokenizer files.
     """
-    import yaml  # ruff: ignore[import-outside-top-level]  # Only needed when reading training configs.
-
-    data = yaml.safe_load(config_yaml.read_text(encoding="utf-8"))
-    framework = data.get("framework") if isinstance(data, dict) else None
-    action_model = framework.get("action_model") if isinstance(framework, dict) else None
-    path = action_model.get("fast_tokenizer_path") if isinstance(action_model, dict) else None
-    folder = Path(str(path)) if path else None
+    path = config_value(config_yaml, (), "framework.action_model.fast_tokenizer_path")
+    folder = Path(path) if path else None
     if (
         folder is None
         or not folder.is_absolute()
@@ -207,7 +202,10 @@ def _fast_tokenizer(config_yaml: Path) -> Path:
 def _copy_backbone(source: Path, destination: Path) -> None:
     destination.mkdir()
     for path in source.rglob("*"):
-        if path.suffix not in {".json", ".safetensors", ".txt", ".model", ".jinja"}:
+        # rglob does not enter a symlinked folder, so it is refused below like a linked file.
+        if path.suffix not in {".json", ".safetensors", ".txt", ".model", ".jinja"} and not (
+            path.is_dir() and path.is_symlink()
+        ):
             continue
         if any(part.startswith(".") for part in path.relative_to(source).parts):
             continue  # Download metadata, such as huggingface_hub's .cache folder.

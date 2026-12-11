@@ -60,14 +60,13 @@ QWENGR00T_OPENVINO_ENV = _bundled_env("qwengr00t-openvino")
 class PolicyEnvironment:
     """One StarVLA framework's locked worker environment and the pins its packages record.
 
-    ``revision`` and ``version`` mirror the project's ``pyproject.toml`` and ``uv.lock``;
+    ``revision`` mirrors the project's ``pyproject.toml`` and ``uv.lock``;
     ``test_duplicated_pins_agree`` keeps them in sync.
     """
 
     policy: str
     env: Environment
     revision: str
-    version: str
     backbone: str = DEFAULT_BACKBONE
 
     @property
@@ -92,34 +91,21 @@ QWENGR00T = PolicyEnvironment(
     policy="QwenGR00T",
     env=QWENGR00T_ENV,
     revision="13d8ad43eb4128554c57227507055ecf9c3a62a2",
-    version="1.0.1",
 )
 # QwenPI, QwenOFT and QwenFast ship in the same pinned StarVLA wheel and need nothing more, so they share
 # QwenGR00T's locked environment; the engine lists a shared environment once.
-QWENPI = PolicyEnvironment(
-    policy="QwenPI",
-    env=QWENGR00T_ENV,
-    revision=QWENGR00T.revision,
-    version=QWENGR00T.version,
-)
-QWENOFT = PolicyEnvironment(
-    policy="QwenOFT",
-    env=QWENGR00T_ENV,
-    revision=QWENGR00T.revision,
-    version=QWENGR00T.version,
-)
-QWENFAST = PolicyEnvironment(
-    policy="QwenFast",
-    env=QWENGR00T_ENV,
-    revision=QWENGR00T.revision,
-    version=QWENGR00T.version,
-)
-VLM_ENVIRONMENTS: dict[str, PolicyEnvironment] = {spec.policy: spec for spec in (QWENGR00T, QWENPI, QWENOFT, QWENFAST)}
+VLM_ENVIRONMENTS: dict[str, PolicyEnvironment] = {
+    QWENGR00T.policy: QWENGR00T,
+    **{
+        policy: PolicyEnvironment(policy, QWENGR00T_ENV, QWENGR00T.revision)
+        for policy in ("QwenPI", "QwenOFT", "QwenFast")
+    },
+}
 # World-model frameworks build on a diffusers world model instead of a VLM; the pinned wheel runs them
 # with the same dependencies, so they share QwenGR00T's environment too.
 WORLD_MODEL_ENVIRONMENTS: dict[str, dict[str, PolicyEnvironment]] = {
     kind: {
-        policy: PolicyEnvironment(policy, QWENGR00T_ENV, QWENGR00T.revision, QWENGR00T.version, backbone=kind)
+        policy: PolicyEnvironment(policy, QWENGR00T_ENV, QWENGR00T.revision, backbone=kind)
         for policy, built_for in WORLD_MODEL_FRAMEWORKS.items()
         if built_for == kind
     }
@@ -136,7 +122,7 @@ POLICY_ENVIRONMENTS: dict[str, PolicyEnvironment] = {
 # does not publish.
 QWEN35_BACKBONE = "qwen3_5"
 QWEN35_ENVIRONMENTS: dict[str, PolicyEnvironment] = {
-    policy: PolicyEnvironment(policy, QWENGR00T_ENV, QWENGR00T.revision, QWENGR00T.version, backbone=QWEN35_BACKBONE)
+    policy: PolicyEnvironment(policy, QWENGR00T_ENV, QWENGR00T.revision, backbone=QWEN35_BACKBONE)
     for policy in OPENVINO_EXPORT_POLICIES
 }
 QWENGR00T_QWEN35 = QWEN35_ENVIRONMENTS["QwenGR00T"]
@@ -154,18 +140,12 @@ QWENGR00T_OPENVINO = PolicyEnvironment(
     policy="QwenGR00T",
     env=QWENGR00T_OPENVINO_ENV,
     revision=QWENGR00T.revision,
-    version=QWENGR00T.version,
 )
 # QwenPI and QwenOFT train in QwenGR00T's environment, so they convert in its OpenVINO one too.
 OPENVINO_EXPORT_ENVIRONMENTS: dict[str, PolicyEnvironment] = {
     QWENGR00T_OPENVINO.policy: QWENGR00T_OPENVINO,
     **{
-        policy: PolicyEnvironment(
-            policy,
-            QWENGR00T_OPENVINO_ENV,
-            QWENGR00T_OPENVINO.revision,
-            QWENGR00T_OPENVINO.version,
-        )
+        policy: PolicyEnvironment(policy, QWENGR00T_OPENVINO_ENV, QWENGR00T_OPENVINO.revision)
         for policy in OPENVINO_EXPORT_POLICIES
         if policy != QWENGR00T_OPENVINO.policy
     },
@@ -209,7 +189,7 @@ def backbone_for(policy: str | None, path: str | Path | None) -> str:
 
     World-model frameworks take ``framework.world_model.base_wm``, the others
     ``framework.qwenvl.base_vlm``. A path StarVLA would load as another model gets the framework's
-    default type; the training worker then refuses it.
+    default type; the engine's config check then refuses it.
 
     Returns:
         A key of ``BACKBONE_ENVIRONMENTS``.
@@ -217,18 +197,7 @@ def backbone_for(policy: str | None, path: str | Path | None) -> str:
     if policy in WORLD_MODEL_FRAMEWORKS:
         kind = dispatched_world_model(str(path)) if path else None
         return kind if kind in BACKBONE_ENVIRONMENTS else WORLD_MODEL_FRAMEWORKS[policy]
-    return backbone_for_path(path)
-
-
-def backbone_for_path(base_vlm: str | Path | None) -> str:
-    """Return the backbone type StarVLA loads for ``framework.qwenvl.base_vlm``, as its VLM dispatch does.
-
-    Paths StarVLA dispatches to another VLM get the default type; the worker then refuses them.
-
-    Returns:
-        A key of ``BACKBONE_ENVIRONMENTS``.
-    """
-    kind = dispatched_backbone(str(base_vlm)) if base_vlm else None
+    kind = dispatched_backbone(str(path)) if path else None
     return kind if kind in BACKBONE_ENVIRONMENTS else DEFAULT_BACKBONE
 
 

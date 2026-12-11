@@ -30,8 +30,6 @@ FAST_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "special_toke
 # StarVLA load that VLM (its get_vlm_model), which packages also use as the backbone folder's name.
 BACKBONES = {"qwen3_vl": "Qwen3-VL", "qwen3_5": "Qwen3.5"}
 DEFAULT_BACKBONE = "qwen3_vl"
-# The backbone type the host chose this worker environment for; the training worker refuses others.
-BACKBONE_VARIABLE = "PHYSICALAI_STARVLA_BACKBONE"
 
 # Backbones StarVLA's path dispatch accepts but its VLA frameworks cannot load, by config model_type.
 # StarVLA loads every "Qwen3-VL" path with the dense Qwen3VLForConditionalGeneration (at the pinned
@@ -142,7 +140,6 @@ def unsupported_backbone(config: object) -> str | None:
 
 __all__ = [
     "BACKBONES",
-    "BACKBONE_VARIABLE",
     "DEFAULT_BACKBONE",
     "FAST_TOKENIZER_FILES",
     "OPENVINO_EXPORT_POLICIES",

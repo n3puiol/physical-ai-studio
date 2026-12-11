@@ -28,8 +28,8 @@ from .descriptor import (
     FAST_DIR,
     WORLD_MODEL_FOLDERS,
     IoSpec,
+    check_package_overrides,
     flatten_actions,
-    parse_config_overrides,
     to_observation,
 )
 
@@ -91,24 +91,19 @@ def load_descriptor(artifact: Path) -> dict[str, Any]:
     if descriptor.get("checkpoint") != PACKAGE_CHECKPOINT:
         msg = f"Package checkpoint must be {PACKAGE_CHECKPOINT!r}."
         raise ValueError(msg)
-    checkpoint = contained_path(artifact, PACKAGE_CHECKPOINT, kind="file")
-    if checkpoint != artifact.resolve(strict=True) / PACKAGE_CHECKPOINT:
-        msg = f"Package checkpoint must resolve directly to {PACKAGE_CHECKPOINT!r}."
-        raise ValueError(msg)
+    contained_path(artifact, PACKAGE_CHECKPOINT, kind="file")
     contained_path(artifact, "model/config.yaml", kind="file")
     contained_path(artifact, "model/dataset_statistics.json", kind="file")
-    if "config_overrides" in descriptor:
-        overrides = descriptor["config_overrides"]
-        if not isinstance(overrides, list) or not overrides or not all(isinstance(item, str) for item in overrides):
-            msg = "Package config_overrides must be a non-empty list of KEY=VALUE strings."
-            raise ValueError(msg)
-        parse_config_overrides(overrides)
+    check_package_overrides(descriptor)
     # A world model is a diffusers folder: model_index.json names its parts.
     contained_path(
         artifact,
         f"{backbone}/{'model_index.json' if backbone in WORLD_MODEL_FOLDERS else 'config.json'}",
         kind="file",
     )
+    if "fast_tokenizer" in descriptor and descriptor["fast_tokenizer"] != FAST_DIR:
+        msg = f"Package fast_tokenizer must be {FAST_DIR!r}."
+        raise ValueError(msg)
     if descriptor["policy"] == "QwenFast":
         if descriptor.get("fast_tokenizer") != FAST_DIR:
             msg = "QwenFast packages carry their FAST tokenizer."
@@ -123,7 +118,7 @@ class StarVLARuntimeAdapter(RuntimeAdapter):
     """Run packaged StarVLA checkpoints in their framework's isolated CUDA environment."""
 
     entrypoint: ClassVar[str | os.PathLike[str] | Traversable] = envs.WORKER_DIR
-    handler: ClassVar[str | None] = "starvla_infer_worker:InferenceHandler"
+    handler: ClassVar[str | None] = "starvla_infer_worker:InferenceServer"
 
     def __init__(
         self,

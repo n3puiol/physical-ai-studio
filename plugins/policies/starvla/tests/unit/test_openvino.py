@@ -25,7 +25,12 @@ from physicalai_starvla_policy_plugin import envs as environments
 from physicalai_starvla_policy_plugin.engine import openvino_packaging as openvino_package
 from physicalai_starvla_policy_plugin.runtime import openvino as openvino_runtime
 from physicalai_starvla_policy_plugin.runtime import openvino_pipeline as pipeline
-from physicalai_starvla_policy_plugin.runtime.descriptor import ARTIFACT, IoSpec, load_openvino_descriptor
+from physicalai_starvla_policy_plugin.runtime.descriptor import (
+    ARTIFACT,
+    OPENVINO_BACKEND,
+    IoSpec,
+    load_openvino_descriptor,
+)
 
 VOCAB = {"[UNK]": 0, "<vs>": 1, "<img>": 2, "<ve>": 3, "pick": 4, "up": 5, "go": 6, "<q>": 7, "STATE": 8, "ACTION": 9}
 
@@ -137,7 +142,7 @@ def test_bfloat16_embeddings_are_exact(tmp_path: Path) -> None:
 
 def test_export_image_size_is_only_read_once_resolved(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.syspath_prepend(str(environments.WORKER_DIR))
-    worker = importlib.import_module("starvla_export_worker")
+    worker = importlib.import_module("starvla_openvino")
 
     export = worker.Export(tmp_path, tmp_path / "out", "fp16", image_size=None)
     with pytest.raises(worker.ExportError, match="image size"):
@@ -250,7 +255,7 @@ class FakePipeline(pipeline.StarVLAPipeline):
 def _write_ov_manifest(package: Path, policy: str) -> None:
     Manifest(
         policy=PolicySpec(name=policy, source=PolicySource()),
-        model=ModelSpec(artifacts={openvino_package.BACKEND: openvino_package.OPENVINO_ARTIFACT}),
+        model=ModelSpec(artifacts={OPENVINO_BACKEND: openvino_package.OPENVINO_ARTIFACT}),
         metadata=MetadataSpec(created_by="physicalai-starvla-policy-plugin"),
     ).save(package / "manifest.json")
 
@@ -496,7 +501,6 @@ def export(artifact: str, output: str, *, weights: str = "fp16", image_size=None
         policy="QwenGR00T",
         env=test_env,
         revision=environments.QWENGR00T_OPENVINO.revision,
-        version=environments.QWENGR00T_OPENVINO.version,
     )
     monkeypatch.setattr(environments, "WORKER_DIR", worker_dir)
     monkeypatch.setattr(environments, "for_openvino_export", lambda _policy: test_spec)

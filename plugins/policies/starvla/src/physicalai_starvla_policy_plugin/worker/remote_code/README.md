@@ -18,4 +18,4 @@ opens no network connections or files. It builds QwenFast's FAST action tokenize
 action chunk, then byte-pair encoding) on top of Transformers' `ProcessorMixin`.
 
 To update a file, review the new upstream revision, copy it unchanged, and update the hash here and in
-`REVIEWED_REMOTE_CODE` (`../starvla_worker_common.py`); a unit test checks that they agree.
+`REVIEWED_REMOTE_CODE` (`../starvla_patches.py`); a unit test checks that they agree.

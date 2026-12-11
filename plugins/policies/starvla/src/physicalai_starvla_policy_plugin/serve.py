@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .runtime.descriptor import ARTIFACT, OPENVINO_ARTIFACT, IoSpec, framework_from_config
+from .runtime.descriptor import ARTIFACT, OPENVINO_ARTIFACT, IoSpec
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -191,7 +191,7 @@ def package_metadata(package: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     metadata = {
         "env": "physicalai_starvla_runtime_server",
         "backend": backend,
-        "policy": descriptor.get("policy") or framework_from_config(package / ARTIFACT / "model" / "config.yaml"),
+        "policy": descriptor["policy"],
         "ckpt_path": str(package),
         "action_chunk_size": horizon,
         "available_unnorm_keys": [descriptor["unnorm_key"]],
@@ -249,7 +249,11 @@ def _handle_frame(policy: RuntimePolicy, frame: object, remote_address: object) 
     except (msgpack.UnpackException, ValueError, TypeError, KeyError, OverflowError) as error:
         logger.warning("Malformed frame from %s: %s", remote_address, error)
         return _error("unknown", "default", f"Malformed frame: {type(error).__name__}: {error}")
-    return respond(policy, message)
+    try:
+        return respond(policy, message)
+    except Exception as error:  # A bad request or a failed reset must not drop the connection.
+        logger.exception("Request from %s failed", remote_address)
+        return _error("unknown", "default", f"{type(error).__name__}: {error}")
 
 
 async def serve(policy: RuntimePolicy, host: str, port: int, ready: Callable[[int], None] | None = None) -> None:

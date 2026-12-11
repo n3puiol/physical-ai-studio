@@ -280,3 +280,23 @@ def test_malformed_frames_return_errors_without_dropping_the_connection(native: 
         client.send(serve.pack({"type": "ping", "request_id": "after-errors"}))
         pong = serve.unpack(client.recv())
         assert pong == {"status": "ok", "ok": True, "type": "ping", "request_id": "after-errors"}
+
+
+def test_bad_types_and_failed_resets_return_errors_without_dropping_the_connection(native: Path) -> None:
+    model = FakeModel()
+    policy = serve.RuntimePolicy(model, native)
+
+    def failing_reset() -> None:
+        msg = "reset failed"
+        raise RuntimeError(msg)
+
+    model.reset = failing_reset  # type: ignore[method-assign]
+    with running(policy) as port, connect(f"ws://127.0.0.1:{port}", compression=None) as client:
+        serve.unpack(client.recv())
+        for message in ({"type": [1]}, {"type": "reset"}):
+            client.send(serve.pack(message))
+            response = serve.unpack(client.recv())
+            assert response["status"] == "error"
+            assert response["ok"] is False
+        client.send(serve.pack({"type": "ping", "request_id": "after-errors"}))
+        assert serve.unpack(client.recv())["status"] == "ok"

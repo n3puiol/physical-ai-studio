@@ -26,7 +26,7 @@ import os
 import numpy as np
 
 
-class InferenceHandler:
+class InferenceServer:
     def __init__(self) -> None:
         self.mapping = None
         self.env_seen = None

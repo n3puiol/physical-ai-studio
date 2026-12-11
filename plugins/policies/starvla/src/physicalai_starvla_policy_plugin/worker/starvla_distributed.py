@@ -21,6 +21,7 @@ import signal
 import subprocess  # ruff: ignore[suspicious-subprocess-import]  # Fixed torchrun argv, shell disabled.  # nosec B404
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,6 +39,7 @@ CANCEL_GRACE_SECONDS = 3.0
 TERMINATE_GRACE_SECONDS = 10.0
 _POLL_SECONDS = 0.1
 _PR_SET_PDEATHSIG = 1
+_MIN_DATA_PARALLEL_GPUS = 2
 
 
 class FileChannel:
@@ -112,13 +114,73 @@ def die_with_parent() -> None:
         os._exit(1)
 
 
-def rank_hooks(directory: Path) -> tuple[FileChannel, SharedCancellation]:
-    """Return the event channel and shared cancellation for the current ``torchrun`` rank.
+class RankContext:
+    """A ``torchrun`` rank's worker context: rank 0 reports to the supervisor, every rank stops together.
 
-    Returns:
-        Rank 0's event file (disabled on other ranks) and the shared cancellation.
+    Raises *ctx*'s ``CancelledError``, so the rank entry point catches it as it would the host's.
     """
-    return FileChannel(directory, int(os.environ.get("RANK", "0"))), SharedCancellation(directory)
+
+    def __init__(self, ctx: Any, directory: Path) -> None:
+        """Serve the rank through the supervisor's *directory* and die with ``torchrun``."""
+        die_with_parent()
+        self.CancelledError = ctx.CancelledError
+        self._channel = FileChannel(directory, int(os.environ.get("RANK", "0")))
+        self._cancellation = SharedCancellation(directory)
+
+    def progress(self, step: int, total: int | None = None, metrics: dict[str, float] | None = None) -> None:
+        """Append rank 0's progress to the supervisor's event file."""
+        self._channel.send({"type": "progress", "step": step, "total": total, "metrics": dict(metrics or {})})
+
+    def raise_if_cancelled(self, step: int | None = None) -> None:
+        """Raise ``CancelledError`` once any rank has seen the supervisor's cancellation; collective across ranks."""
+        del step
+        if self._cancellation.is_set():
+            raise self.CancelledError
+
+
+class DirectContext:
+    """The worker context of a rank process ``torchrun`` started directly, outside ``isolate``."""
+
+    class CancelledError(Exception):
+        """Cancellation of a rank process."""
+
+    def __init__(self) -> None:
+        """Start uncancelled."""
+        self.cancelled = threading.Event()
+
+    def progress(self, step: int, total: int | None = None, metrics: dict[str, float] | None = None) -> None:  # ruff: ignore[no-self-use]
+        """Ignore progress; :class:`RankContext` reports it."""
+        del step, total, metrics
+
+    def raise_if_cancelled(self, step: int | None = None) -> None:
+        """Raise ``CancelledError`` if cancellation has been requested."""
+        del step
+        if self.cancelled.is_set():
+            raise self.CancelledError
+
+
+def train_on_all_gpus(ctx: Any, arguments: Sequence[str]) -> None:
+    """Supervise one ``torchrun`` rank per visible GPU, each training with *arguments* (see `main`).
+
+    Raises *ctx*'s ``CancelledError`` if the host cancelled training.
+
+    Raises:
+        ValueError: If fewer than two GPUs are visible.
+    """
+    processes = visible_gpus()
+    if processes < _MIN_DATA_PARALLEL_GPUS:
+        msg = f"--all_devices trains on every visible GPU and needs at least two; this worker sees {processes}."
+        raise ValueError(msg)
+    worker = Path(__file__).resolve()
+    command = torchrun_command(worker, [item for item in arguments if item != "--all_devices"], processes)
+
+    def relay(event: dict[str, Any]) -> None:
+        if event.get("type") == "progress":
+            ctx.progress(int(event["step"]), event.get("total"), event.get("metrics"))
+
+    if supervise(command, send=relay, cancelled=ctx.cancelled, worker_dir=worker.parent):
+        ctx.raise_if_cancelled()
+        raise ctx.CancelledError
 
 
 def leave_process_group() -> None:
@@ -235,7 +297,7 @@ def supervise(
     return False
 
 
-def _relay(stream: Any, pending: bytes, send: Callable[[dict[str, Any]], None]) -> bytes:  # ruff: ignore[any-type]
+def _relay(stream: Any, pending: bytes, send: Callable[[dict[str, Any]], None]) -> bytes:
     """Forward complete JSONL event lines and keep any incomplete tail.
 
     Returns:
@@ -249,18 +311,45 @@ def _relay(stream: Any, pending: bytes, send: Callable[[dict[str, Any]], None]) 
     return pending
 
 
+def main() -> int:
+    """Entry point of a ``torchrun`` rank: train with this process's arguments.
+
+    Returns:
+        Zero on success or a rank's cancellation (``torchrun`` treats a nonzero rank as failed and
+        stops the others); nonzero on other cancellations.
+    """
+    import starvla_train_worker  # A sibling worker module; it imports this one.
+
+    ctx = DirectContext()
+    try:
+        starvla_train_worker.train(ctx, sys.argv[1:])
+    except ctx.CancelledError:
+        if os.environ.get(DISTRIBUTED_DIR_VARIABLE) is not None:
+            leave_process_group()
+            return 0
+        return 1
+    return 0
+
+
 __all__ = [
     "CANCEL",
     "CANCEL_GRACE_SECONDS",
     "DISTRIBUTED_DIR_VARIABLE",
     "EVENTS",
     "TERMINATE_GRACE_SECONDS",
+    "DirectContext",
     "FileChannel",
+    "RankContext",
     "SharedCancellation",
     "die_with_parent",
     "leave_process_group",
-    "rank_hooks",
+    "main",
     "supervise",
     "torchrun_command",
+    "train_on_all_gpus",
     "visible_gpus",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

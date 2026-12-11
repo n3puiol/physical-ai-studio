@@ -190,6 +190,21 @@ def parse_config_overrides(overrides: Sequence[str]) -> list[tuple[str, Any]]:
     return parsed
 
 
+def check_package_overrides(descriptor: Mapping[str, Any]) -> None:
+    """Validate a package descriptor's optional ``config_overrides``, which may come from an untrusted package.
+
+    Raises:
+        ValueError: If they are not a non-empty list of valid ``KEY=VALUE`` strings.
+    """
+    if "config_overrides" not in descriptor:
+        return
+    overrides = descriptor["config_overrides"]
+    if not isinstance(overrides, list) or not overrides or not all(isinstance(item, str) for item in overrides):
+        msg = "Package config_overrides must be a non-empty list of KEY=VALUE strings."
+        raise ValueError(msg)
+    parse_config_overrides(overrides)
+
+
 def apply_config_overrides(config: dict[str, Any], overrides: Sequence[tuple[str, Any]]) -> dict[str, Any]:
     """Set parsed overrides in a loaded config, creating missing parents.
 
@@ -253,12 +268,7 @@ def load_openvino_descriptor(artifact: Path) -> dict[str, Any]:
     if not isinstance(image, dict) or type(image.get("cameras")) is not int or len(io.cameras) != image["cameras"]:
         msg = "Package camera mapping differs from the exported camera count."
         raise ValueError(msg)
-    if "config_overrides" in descriptor:
-        overrides = descriptor["config_overrides"]
-        if not isinstance(overrides, list) or not overrides or not all(isinstance(item, str) for item in overrides):
-            msg = "Package config_overrides must be a non-empty list of KEY=VALUE strings."
-            raise ValueError(msg)
-        parse_config_overrides(overrides)
+    check_package_overrides(descriptor)
     return descriptor
 
 

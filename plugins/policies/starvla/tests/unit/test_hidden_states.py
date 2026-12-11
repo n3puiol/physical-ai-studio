@@ -5,7 +5,7 @@
 
 import pytest
 
-from physicalai_starvla_policy_plugin.worker import starvla_worker_common as common
+from physicalai_starvla_policy_plugin.worker import starvla_patches as patches
 
 
 def test_qwen3_vl_records_the_hidden_states_starvla_trained_on(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -44,8 +44,8 @@ def test_qwen3_vl_records_the_hidden_states_starvla_trained_on(monkeypatch: pyte
     # transformers 5: the last entry is the normalized output, and layer 0's entry lacks the features.
     assert torch.equal(stock.hidden_states[-1], stock.last_hidden_state)
 
-    common.restore_qwen3_vl_hidden_states()
-    common.restore_qwen3_vl_hidden_states()  # A second call changes nothing.
+    patches.restore_qwen3_vl_hidden_states()
+    patches.restore_qwen3_vl_hidden_states()  # A second call changes nothing.
     restored = run()
 
     assert torch.equal(restored.last_hidden_state, stock.last_hidden_state)

@@ -48,8 +48,7 @@ extend-exclude = ["src/physicalai_starvla_policy_plugin/worker/remote_code/fast/
 # Rich plugin subpackages define their entry-point symbols directly in __init__.py.
 "src/physicalai_starvla_policy_plugin/{envs,engine,runtime}/__init__.py" = ["non-empty-init-module"]
 "tests/**/*.py" = ["undocumented-public-function", "assert", "magic-value-comparison", "import-private-name", "private-member-access"]
-"src/physicalai_starvla_policy_plugin/worker/*.py" = ["print", "import-outside-top-level"]
-# Upstream exposes no public callbacks; hooks wrap its pinned trainer methods.
-"src/physicalai_starvla_policy_plugin/worker/starvla_train_worker.py" = ["private-member-access"]
-# Converts untyped upstream torch/StarVLA objects and reads their private normalizer and wrapper state.
-"src/physicalai_starvla_policy_plugin/worker/starvla_export_worker.py" = ["any-type", "private-member-access", "import-private-name"]
+# Workers adapt untyped upstream code, including its private members.
+"src/physicalai_starvla_policy_plugin/worker/*.py" = ["print", "import-outside-top-level", "any-type", "private-member-access"]
+# Reads StarVLA's private normalizer and wrapper state to convert them.
+"src/physicalai_starvla_policy_plugin/worker/starvla_openvino.py" = ["import-private-name"]

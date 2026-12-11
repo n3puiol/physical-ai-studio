@@ -39,6 +39,7 @@ def test_package_roundtrip(package: Path, io: IoSpec) -> None:
         ("unnorm_key", 2),
         ("environment", {}),
         ("io", []),
+        ("fast_tokenizer", "/abs/elsewhere"),
     ],
 )
 def test_bad_descriptor(package: Path, field: str, value: object) -> None:
@@ -86,7 +87,7 @@ def test_failed_export_is_atomic(tmp_path: Path, checkpoint: Path, backbone: Pat
     with pytest.raises(ValueError, match="symlinks"):
         write_package(checkpoint, output, backbone=backbone, io=io, unnorm_key="franka")
     assert not output.exists()
-    assert not list(tmp_path.glob(".starvla-*"))
+    assert not list(tmp_path.glob(".failed.*"))
 
 
 def test_pickle_checkpoint_is_rejected(tmp_path: Path, backbone: Path, io: IoSpec) -> None:
@@ -281,6 +282,21 @@ def test_wan_runs_are_packaged_with_their_wan22_folder(
     assert descriptor["backbone"] == "Wan2.2-TI2V"
     assert package_environment(descriptor) is environments.POLICY_ENVIRONMENTS["WanOFT"]
     assert (package / ARTIFACT / "Wan2.2-TI2V" / "vae" / "config.json").is_file()
+
+
+def test_a_symlinked_world_model_folder_is_refused(tmp_path: Path, checkpoint: Path, io: IoSpec) -> None:
+    (checkpoint.parents[1] / "config.yaml").write_text("framework:\n  name: WanOFT\n")
+    wan = tmp_path / "Wan2.2-TI2V-5B-Diffusers"
+    (wan / "transformer").mkdir(parents=True)
+    (wan / "transformer" / "diffusion_pytorch_model.safetensors").write_bytes(b"weights")
+    (wan / "model_index.json").write_text('{"_class_name": "WanPipeline"}')
+    vae = tmp_path / "elsewhere" / "vae"
+    vae.mkdir(parents=True)
+    (vae / "config.json").write_text('{"z_dim": 48}')
+    (wan / "vae").symlink_to(vae, target_is_directory=True)
+    with pytest.raises(ValueError, match="Materialize backbone symlinks"):
+        write_package(checkpoint, tmp_path / "linked", backbone=wan, io=io, unnorm_key="franka")
+    assert not (tmp_path / "linked").exists()
 
 
 QWENPI_CONFIG = """framework:

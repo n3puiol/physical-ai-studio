@@ -39,8 +39,9 @@ from `framework.name` in the training YAML and the backbone StarVLA loads for
 the same dependencies share a project: QwenPI, QwenOFT, QwenFast and the world-model frameworks use QwenGR00T's `envs/qwengr00t/`, so the engine
 lists and prepares it once. A framework that needs other dependencies gets its own project, so
 frameworks never share a resolution they were not locked for. There is no default environment: a
-framework without an entry is rejected, and the training worker refuses a config whose
-`framework.name` differs from the framework the engine chose its environment for.
+framework without an entry is rejected. The engine checks the training config before it starts the
+worker (`engine/config.py`): the backbone or world model, QwenFast's FAST tokenizer, co-training data and
+`run_id` must be ones the chosen environment can train.
 
 To add a framework that the pinned StarVLA wheel already runs, add a `PolicyEnvironment` entry with
 the shared `name`. For other dependencies, copy `envs/qwengr00t/`, change them, lock the copy with
@@ -65,7 +66,7 @@ changed what Qwen3-VL's text model records in `hidden_states`, which StarVLA's a
 last entry became the output after the final RMSNorm (it was the last decoder layer's output before
 it), and the DeepStack visual features are added to a copy, so the first layers' entries no longer
 include them. The workers restore 4.57's behaviour for Qwen3-VL (`restore_qwen3_vl_hidden_states`
-in `worker/starvla_worker_common.py`, checked by `test_hidden_states.py`). Without it, StarVLA's
+in `worker/starvla_patches.py`, checked by `test_hidden_states.py`). Without it, StarVLA's
 published QwenOFT LIBERO checkpoint succeeded in 24 of 100 LIBERO-goal episodes instead of 98.
 Qwen3.5 keeps transformers 5's behaviour, which StarVLA's Qwen3.5 code was written for. The checks rerun
 on these versions are under [After the move to PyTorch 2.15 and transformers 5](#after-the-move-to-pytorch-215-and-transformers-5).
@@ -323,7 +324,7 @@ the frameworks validated on it as the enablement `qwen35`.
 
 The engine detects the backbone as StarVLA picks the VLM: a `framework.qwenvl.base_vlm` whose path
 contains `Qwen3.5` (and not `Qwen3-VL`, which StarVLA checks first) is a Qwen3.5 backbone, and the
-training worker checks that the backbone's `config.json` says `qwen3_5`. Packages keep the backbone
+engine checks that the backbone's `config.json` says `qwen3_5`. Packages keep the backbone
 in a `Qwen3.5` folder.
 
 Not supported on Qwen3.5: QwenFast, which needs a Qwen3.5 backbone with StarVLA's action tokens that
@@ -453,7 +454,7 @@ WanGR00T, WanOFT and WanPI put the same three heads on Wan2.2-TI2V-5B, Wan-AI's 
 model (a UMT5 text encoder, Wan2.2's 16× VAE and a 30-block video DiT of width 3072). They also use
 QwenGR00T's environment. The world model is `framework.world_model.base_wm`: a local copy of the
 diffusers folder of `Wan-AI/Wan2.2-TI2V-5B-Diffusers` (Apache-2.0, not gated). StarVLA picks the model by
-`Wan2` or `TI2V` in that path (any case), and the training worker checks that its `model_index.json`
+`Wan2` or `TI2V` in that path (any case), and the engine checks that its `model_index.json`
 names a `WanPipeline` with Wan2.2-TI2V's VAE (`z_dim` 48 in `vae/config.json`). Wan2.1 folders are
 refused before training: StarVLA's wrapper encodes 480×832 frames and its DiT takes at most 1,024
 tokens, which Wan2.2's VAE fits (390 per frame) and Wan2.1's 8× VAE does not (1,560). Download the
@@ -624,7 +625,7 @@ worker, or a crashed host, frees every GPU.
 
 Co-training stays on one GPU: without DeepSpeed, StarVLA's co-training step runs a second backward
 pass for the VLM loss, through the VLM outside the parallel wrapper, and DistributedDataParallel
-supports one backward pass per step. The worker refuses `all_devices` for a co-training config.
+supports one backward pass per step. The engine refuses `all_devices` for a co-training config.
 
 DistributedDataParallel is told to look for trainable parameters that a step leaves unused (an
 untrained state encoder, for one); otherwise it stops at the second step. Upstream's multi-GPU

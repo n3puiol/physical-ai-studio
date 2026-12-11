@@ -24,9 +24,9 @@ from physicalai.engine import (
 from physicalai.inference.utils import ModalityIoSpec
 
 from physicalai_starvla_policy_plugin import envs
-from physicalai_starvla_policy_plugin.models import BACKBONE_VARIABLE
 from physicalai_starvla_policy_plugin.runtime.descriptor import RUN_INFO, IoSpec, framework_from_config
 
+from .config import check_config
 from .openvino_packaging import write_openvino_package
 from .packaging import backbone_from_config, write_package
 
@@ -35,9 +35,6 @@ if TYPE_CHECKING:
 
     from physicalai.engine import TrainHooks
 
-
-# The framework the host chose the worker environment for; the training worker refuses any other.
-FRAMEWORK_VARIABLE = "PHYSICALAI_STARVLA_FRAMEWORK"
 
 # StarVLA has no OpenVINO path; the plugin adds one, converting in its own locked environment,
 # which every framework with an OpenVINO export shares.
@@ -107,15 +104,20 @@ class StarVLAEngine(TrainingEngine):
     def cli(cls, argv: Sequence[str], *, interpreter: str | Path | None = None) -> int:
         """Pass native --config_yaml and OmegaConf dotlist arguments to the framework's worker.
 
+        The config is checked first, as for ``run``; without a readable config (``--help``) the
+        worker answers on its own.
+
         Returns:
             Native process exit code.
         """
         config, overrides = _config_from_cli(argv)
-        policy = framework_from_config(config, overrides)
-        spec = envs.for_policy(policy, backbone_from_config(config, overrides))
-        variables = {"PHYSICALAI_STARVLA_PROVENANCE": json.dumps(spec.provenance()), BACKBONE_VARIABLE: spec.backbone}
-        if policy is not None:
-            variables[FRAMEWORK_VARIABLE] = spec.policy
+        spec = envs.for_policy(framework_from_config(config, overrides), backbone_from_config(config, overrides))
+        if config is not None:
+            argv = [
+                *argv,
+                *check_config(Path(config).expanduser(), overrides, spec, all_devices="--all_devices" in argv),
+            ]
+        variables = {"PHYSICALAI_STARVLA_PROVENANCE": json.dumps(spec.provenance())}
         return run_cli(
             spec.env,
             argv,
@@ -149,7 +151,7 @@ class StarVLAEngine(TrainingEngine):
             Native training output and final checkpoint.
 
         Raises:
-            ValueError: If settings, device, or output name are invalid.
+            ValueError: If settings, device, output name or the training config are invalid.
             TypeError: If ``all_devices`` is not a boolean.
         """
         unknown = set(settings) - {"config_yaml", "overrides", "all_devices"}
@@ -179,21 +181,15 @@ class StarVLAEngine(TrainingEngine):
             framework_from_config(config_yaml, overrides) or "",
             backbone_from_config(config_yaml, overrides),
         )
-        variables = {
-            **device_variables,
-            "PHYSICALAI_STARVLA_PROVENANCE": json.dumps(spec.provenance()),
-            FRAMEWORK_VARIABLE: spec.policy,
-            BACKBONE_VARIABLE: spec.backbone,
-        }
-        argv = [
-            "--config_yaml",
-            str(config_yaml),
+        overrides = [
             *overrides,
             f"datasets.vla_data.data_root_dir={json.dumps(str(dataset.expanduser().resolve(strict=True)))}",
             f"run_root_dir={json.dumps(str(output.parent))}",
             f"run_id={output.name}",
-            *(["--all_devices"] if all_devices else []),
         ]
+        overrides += check_config(config_yaml, overrides, spec, all_devices=all_devices)
+        variables = {**device_variables, "PHYSICALAI_STARVLA_PROVENANCE": json.dumps(spec.provenance())}
+        argv = ["--config_yaml", str(config_yaml), *overrides, *(["--all_devices"] if all_devices else [])]
         return run_worker(
             spec.env,
             envs.WORKER_DIR,
@@ -238,8 +234,9 @@ class StarVLAEngine(TrainingEngine):
 
         Raises:
             ValueError: If the backend or an option is unsupported, both ``options`` and keyword
-                options are given, a setting is missing, the run record has other pins, or a config
-                override is malformed or changes a setting the package is built from.
+                options are given, the checkpoint is not a ``.safetensors`` file, a setting is missing,
+                the run record has other pins, or a config override is malformed or changes a setting
+                the package is built from.
         """
         selected = "native" if backend is None else backend
         if selected not in {"native", "openvino"}:
@@ -260,6 +257,9 @@ class StarVLAEngine(TrainingEngine):
             msg = "openvino_weights, image_size and interpreter apply to the openvino backend only."
             raise ValueError(msg)
         checkpoint = cls.checkpoint_path(source)
+        if checkpoint.suffix != ".safetensors" or not checkpoint.is_file():
+            msg = "Export needs a local .safetensors checkpoint, not a pickle/.pt file."
+            raise ValueError(msg)
         backbone, io, unnorm_key = _export_settings(checkpoint, resolved)
         if selected == "openvino":
             return write_openvino_package(
@@ -396,7 +396,6 @@ def _export_settings(checkpoint: Path, options: StarVLAExportOptions) -> tuple[P
 
 
 __all__ = [
-    "FRAMEWORK_VARIABLE",
     "OPENVINO_ENABLEMENT",
     "QWEN35_ENABLEMENT",
     "StarVLAEngine",

@@ -31,9 +31,6 @@ from .packaging import write_package
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-BACKEND = OPENVINO_BACKEND
-WEIGHT_FORMATS = pipeline.WEIGHT_FORMATS
-
 
 def _check_backbone(config_file: Path) -> None:
     """Refuse a backbone the OpenVINO export cannot convert; a missing config is left to the native export.
@@ -75,8 +72,8 @@ def write_openvino_package(
     Raises:
         ValueError: If options are invalid.
     """
-    if weights not in WEIGHT_FORMATS:
-        msg = f"weights must be one of {', '.join(WEIGHT_FORMATS)}."
+    if weights not in pipeline.WEIGHT_FORMATS:
+        msg = f"weights must be one of {', '.join(pipeline.WEIGHT_FORMATS)}."
         raise ValueError(msg)
     if image_size is not None and (len(image_size) != 2 or any(type(v) is not int or v <= 0 for v in image_size)):  # ruff: ignore[magic-value-comparison]
         msg = "image_size must be (height, width) in pixels."
@@ -126,7 +123,7 @@ def write_openvino_package(
         load_openvino_descriptor(artifact)
         Manifest(
             policy=PolicySpec(name=policy, source=PolicySource()),
-            model=ModelSpec(artifacts={BACKEND: OPENVINO_ARTIFACT}),
+            model=ModelSpec(artifacts={OPENVINO_BACKEND: OPENVINO_ARTIFACT}),
             metadata=MetadataSpec(created_by="physicalai-starvla-policy-plugin"),
         ).save(staged / "manifest.json")
     return destination

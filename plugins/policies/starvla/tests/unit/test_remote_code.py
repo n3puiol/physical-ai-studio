@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from physicalai_starvla_policy_plugin import envs as environments
-from physicalai_starvla_policy_plugin.worker import starvla_worker_common as common
+from physicalai_starvla_policy_plugin.worker import starvla_patches as patches
 
 WORKER = Path(str(environments.WORKER_DIR))
 REMOTE_CODE = WORKER / "remote_code"
@@ -27,7 +27,7 @@ def worker_path(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_vendored_files_are_the_reviewed_upstream_files() -> None:
     readme = (REMOTE_CODE / "README.md").read_text()
-    for module, (package, digest) in common.REVIEWED_REMOTE_CODE.items():
+    for module, (package, digest) in patches.REVIEWED_REMOTE_CODE.items():
         source = REMOTE_CODE / package / f"{module}.py"
         assert hashlib.sha256(source.read_bytes()).hexdigest() == digest, source
         assert f"`{package}/{module}.py`" in readme
@@ -36,13 +36,13 @@ def test_vendored_files_are_the_reviewed_upstream_files() -> None:
 
 def test_unreviewed_remote_code_is_refused(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match=r"modeling_molmo2\.py\) has not been reviewed"):
-        common.load_reviewed_class("modeling_molmo2.Molmo2ForCausalLM", tmp_path)
+        patches.load_reviewed_class("modeling_molmo2.Molmo2ForCausalLM", tmp_path)
 
 
 def test_a_model_folder_copy_must_match_the_reviewed_revision(tmp_path: Path) -> None:
     (tmp_path / "processing_action_tokenizer.py").write_text("# Another revision.\n")
     with pytest.raises(RuntimeError, match=r"differs from the reviewed processing_action_tokenizer\.py"):
-        common.load_reviewed_class("processing_action_tokenizer.UniversalActionProcessor", tmp_path)
+        patches.load_reviewed_class("processing_action_tokenizer.UniversalActionProcessor", tmp_path)
 
 
 @pytest.mark.usefixtures("worker_path")
@@ -53,7 +53,7 @@ def test_reviewed_classes_come_from_the_vendored_copies(tmp_path: Path, *, copy:
     if copy:  # A downloaded tokenizer folder carries the identical upstream file.
         shutil.copy2(REMOTE_CODE / "fast" / "processing_action_tokenizer.py", tmp_path)
 
-    cls = common.load_reviewed_class(
+    cls = patches.load_reviewed_class(
         "physical-intelligence/fast--processing_action_tokenizer.UniversalActionProcessor",
         tmp_path,
     )
@@ -70,7 +70,7 @@ def test_transformers_asks_the_reviewed_loader(monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(dynamic, "get_class_from_dynamic_module", dynamic.get_class_from_dynamic_module)
     monkeypatch.setattr(auto_factory, "get_class_from_dynamic_module", auto_factory.get_class_from_dynamic_module)
 
-    common.restrict_remote_code()
+    patches.restrict_remote_code()
 
     assert auto_factory.get_class_from_dynamic_module is dynamic.get_class_from_dynamic_module
     with pytest.raises(RuntimeError, match=r"modeling_molmo2\.py\) has not been reviewed"):
@@ -87,7 +87,7 @@ def test_guard_remote_code_refuses_all_by_default(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(dynamic, "get_class_from_dynamic_module", dynamic.get_class_from_dynamic_module)
     monkeypatch.setattr(auto_factory, "get_class_from_dynamic_module", auto_factory.get_class_from_dynamic_module)
 
-    common.guard_remote_code()
+    patches.guard_remote_code()
 
     with pytest.raises(RuntimeError, match="disabled in isolated workers"):
         auto_factory.get_class_from_dynamic_module(
@@ -98,7 +98,8 @@ def test_guard_remote_code_refuses_all_by_default(monkeypatch: pytest.MonkeyPatc
 
 @pytest.mark.usefixtures("worker_path")
 def test_openvino_export_load_restricts_remote_code_first(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    worker = importlib.import_module("starvla_export_worker")
+    worker = importlib.import_module("starvla_openvino")
+    worker_patches = importlib.import_module("starvla_patches")
     order: list[str] = []
 
     def fake_restrict() -> None:
@@ -106,7 +107,7 @@ def test_openvino_export_load_restricts_remote_code_first(monkeypatch: pytest.Mo
         msg = "stop-after-guard"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(worker, "restrict_remote_code", fake_restrict)
+    monkeypatch.setattr(worker_patches, "restrict_remote_code", fake_restrict)
     job = worker.Export(artifact=tmp_path, output=tmp_path / "out", weights="fp16", image_size=(4, 4))
     with pytest.raises(RuntimeError, match="stop-after-guard"):
         worker.load(job)
@@ -115,7 +116,7 @@ def test_openvino_export_load_restricts_remote_code_first(monkeypatch: pytest.Mo
 
 def _fast_folder(root: Path) -> Path:
     root.mkdir(parents=True)
-    for name in common.FAST_TOKENIZER_FILES:
+    for name in patches.models.FAST_TOKENIZER_FILES:
         (root / name).write_text("{}")
     return root
 
@@ -132,19 +133,19 @@ def test_fast_tokenizer_replaces_starvlas_hard_coded_location(tmp_path: Path, mo
 
     module = SimpleNamespace(Fast_Action_Tokenizer=Tokenizer)
     monkeypatch.setitem(sys.modules, "starVLA.model.modules.action_model.fast_ActionHeader", module)
-    monkeypatch.setattr(common, "load_fast_processor", lambda folder: ("plugin", folder))
+    monkeypatch.setattr(patches, "load_fast_processor", lambda folder: ("plugin", folder))
     folder = _fast_folder(tmp_path / "fast")
 
-    common.use_fast_tokenizer(folder)
+    patches.use_fast_tokenizer(folder)
 
     tokenizer = Tokenizer()
     assert tokenizer.initialized
     assert tokenizer.fast_tokenizer == ("plugin", folder)
     assert Tokenizer(str(tmp_path / "other")).fast_tokenizer == ("plugin", tmp_path / "other")
     with pytest.raises(ValueError, match="missing"):
-        common.use_fast_tokenizer(tmp_path)
+        patches.use_fast_tokenizer(tmp_path)
     with pytest.raises(ValueError, match="absolute"):
-        common.use_fast_tokenizer(Path("fast"))
+        patches.use_fast_tokenizer(Path("fast"))
 
 
 @pytest.mark.usefixtures("worker_path")
@@ -159,7 +160,7 @@ def test_the_fast_processor_loads_its_tokenizer_from_the_folder(tmp_path: Path) 
     (tmp_path / "tokenizer_config.json").write_text('{"tokenizer_class": "PreTrainedTokenizerFast"}')
     (tmp_path / "processor_config.json").write_text('{"scale": 10, "vocab_size": 64, "min_token": -32}')
 
-    processor = common.load_fast_processor(tmp_path)
+    processor = patches.load_fast_processor(tmp_path)
 
     assert type(processor).__name__ == "UniversalActionProcessor"
     assert Path(sys.modules[type(processor).__module__].__file__).parent == REMOTE_CODE / "fast"
