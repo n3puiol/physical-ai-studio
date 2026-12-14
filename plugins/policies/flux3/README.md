@@ -103,8 +103,10 @@ float32 on CPUs (`inference_precision=` overrides; `activations_scale_factor=` s
 overflow guard), with a compiled-model cache outside the package (`cache_dir=`, `$PHYSICALAI_FLUX3_CACHE`).
 Native packages keep the CUDA-only rule; the adapter's `auto` device now resolves per package format.
 
-Known gaps: only tiny random-weight checkpoints have been run end to end (the 6.9B DiT exports in float32 on
-the CPU, which needs well over 31 GB of RAM); one text length per package (history-profile checkpoints always
+Known gaps: only random-weight checkpoints have been run (tiny end to end; real widths with 1 early and 2 or 6
+joint blocks through the export and on the GPU). The export builds the DiT in float32 on the CPU: 17.5 GB peak
+RSS for 1 + 2 blocks, about 4 bytes more per parameter, so the 6.9B DiT needs a bfloat16 or per-graph export
+before it fits a 31 GB host. One text length per package (history-profile checkpoints always
 use their fixed length; default-profile captions must stay within the exported 80-token bucket); `int4_sym` and
 `int8_asym` accuracy on real weights is unmeasured; the text encoder runs in PyTorch on the CPU. To run the
 opt-in end-to-end smoke test (tiny random checkpoint, export, Runtime on each device, parity with native
