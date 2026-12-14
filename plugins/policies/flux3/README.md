@@ -2,8 +2,8 @@
 
 Trains [FLUX 3 Action](https://github.com/black-forest-labs/flux-action) with Black Forest Labs' own trainer
 in a locked worker environment managed by `physicalai.isolate`. The worker project (`envs/default/`) pins
-`flux-action` to commit `aea7863f` with torch 2.10 (CUDA 12.8) and the matching NATTEN wheel. Linux and NVIDIA
-GPUs are required.
+`flux-action` to commit `aea7863f` with torch 2.10 (CUDA 12.8) and the matching NATTEN wheel. Training and native
+inference require Linux and NVIDIA GPUs; [OpenVINO packages](#openvino-prototype) run on Intel GPUs and CPUs.
 
 ## Train on a LeRobot dataset
 
@@ -69,6 +69,52 @@ the isolated worker at cached or local shared frozen components. Pass `frame_hw=
 standalone directory that has no accompanying `flux3_train.json` (for example `(256, 256)` for SO-101 or `(360, 640)`
 for DROID). On `Flux3RuntimeAdapter`, `offline=False` (default) allows `uv` to provision the locked worker environment
 on first run while `hub_offline=True` (default) forces `HF_HUB_OFFLINE=1` inside the worker during inference.
+
+### OpenVINO (prototype)
+
+`export(..., backend="openvino")` converts the policy to OpenVINO graphs for Intel GPUs (and CPUs). The export
+and the inference both run in a second locked worker environment (`envs/openvino/`: the same `flux-action`
+commit with CPU Torch, OpenVINO 2026.5.1 and NNCF; no NATTEN, no CUDA). Upstream code is not patched: the
+plugin's worker (`ov_worker/`) swaps in what OpenVINO cannot convert, inside its own process only (a
+pure-PyTorch neighborhood attention for NATTEN, a rank-4 view for the VAE's q/k RMSNorm, host-side RoPE
+tables and timestep sinusoids).
+
+```python
+package = Engine.get("flux3").export(
+    "runs/flux3-so101",
+    "exports/flux3-so101-ov",
+    backend="openvino",
+    cameras={"images.scene": "overview", "images.wrist": "wrist"},
+    weights="int8_asym",  # DiT weights: int8_asym (default), int4_sym (group 128), fp16, fp32
+)
+
+with InferenceModel(package, device="GPU", seed=42) as model:  # "auto", "GPU", "GPU.N", "CPU", "xpu[:N]"
+    action = model.select_action(obs)
+```
+
+The package holds four static-shape IRs under `flux3_action.flux3/openvino/`: `vae_encoder` (one canvas frame
+to its latent), `dit_text` (per caption), `dit_observation` (per request) and `dit_step` (one denoiser call,
+with the step's modulation folded in), plus the policy `config.json`. `package.json` records the weight
+formats, token shapes and the export's OpenVINO-vs-PyTorch float32 check (per graph and for one whole action
+chunk). Upstream `FluxActionPolicy` still runs everything around the networks in the worker: observation
+history, canvas composition, the Qwen3-VL text encoder (PyTorch on the CPU, cached per caption), seeded CPU
+noise, the Euler/UniPC solver with two-pass CFG, and the action queue. Graphs compile with float16 on GPUs and
+float32 on CPUs (`inference_precision=` overrides; `activations_scale_factor=` sets OpenVINO's float16
+overflow guard), with a compiled-model cache outside the package (`cache_dir=`, `$PHYSICALAI_FLUX3_CACHE`).
+Native packages keep the CUDA-only rule; the adapter's `auto` device now resolves per package format.
+
+Known gaps: only tiny random-weight checkpoints have been run end to end (the 6.9B DiT exports in float32 on
+the CPU, which needs well over 31 GB of RAM); one text length per package (history-profile checkpoints always
+use their fixed length; default-profile captions must stay within the exported 80-token bucket); `int4_sym` and
+`int8_asym` accuracy on real weights is unmeasured; the text encoder runs in PyTorch on the CPU. To run the
+opt-in end-to-end smoke test (tiny random checkpoint, export, Runtime on each device, parity with native
+PyTorch float32):
+
+```bash
+FLUX3_OPENVINO_SMOKE=1 FLUX3_OPENVINO_SMOKE_DEVICES=GPU,CPU \
+  uv run --project plugins/policies/flux3 --extra train --extra tests \
+  pytest plugins/policies/flux3/tests/test_openvino_smoke.py
+```
 
 ### Security / Trust Model
 
