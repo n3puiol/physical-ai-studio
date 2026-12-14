@@ -5,8 +5,8 @@
 
 Upstream's prepared inference DiT (``flux_action.models.transformer_inf_bf16.BF16InferenceDiT``) already phases
 a prediction: text math once per caption, observation math once per request, and a static hot path per
-denoising step. The graphs here wrap exactly those methods (loaded with the checkpoint's weights in
-float32):
+denoising step. The graphs here wrap exactly those methods and compute in float32 (the export keeps their
+weights at the checkpoint's precision and upcasts them in the graph, see ``flux3_ov_weights``):
 
 ========================  ==========================================================================
 ``vae_encoder``           frame ``(1, 3, Hc, Wc)`` in [-1, 1] -> latent ``(1, 96, 1, Hc/32, Wc/32)``
@@ -28,14 +28,11 @@ from typing import Any
 
 import torch
 from flux3_ov_overrides import RopePassthrough
+from flux3_ov_weights import DIT_OBSERVATION, DIT_STEP, DIT_TEXT, VAE_ENCODER
 from flux_action.inference import sampling
 from flux_action.models import transformer_inf_bf16 as inf
 from torch import Tensor, nn
 
-VAE_ENCODER = "vae_encoder"
-DIT_TEXT = "dit_text"
-DIT_OBSERVATION = "dit_observation"
-DIT_STEP = "dit_step"
 GRAPHS = (VAE_ENCODER, DIT_TEXT, DIT_OBSERVATION, DIT_STEP)
 
 
@@ -114,22 +111,17 @@ def prepared_dims(config: Any) -> inf.Dims:
     return dims
 
 
-def prepared_dit(dit: nn.Module, config: Any) -> inf.BF16InferenceDiT:
-    """Upstream's prepared inference DiT, holding *dit*'s weights in float32.
+def prepared_dit(config: Any, in_channels: Mapping[str, int]) -> inf.BF16InferenceDiT:
+    """Upstream's prepared inference DiT for *config*, packed, on the meta device (no weights allocated).
+
+    *in_channels* maps its four streams to their input channels (``CheckpointWeights.in_channels``). The
+    export loads each graph's weights into it with ``flux3_ov_weights.WeightSlots``.
 
     Returns:
-        A packed, eval-mode ``BF16InferenceDiT`` on the CPU.
+        A packed, eval-mode ``BF16InferenceDiT`` whose parameters are on the meta device.
     """
-    dims = prepared_dims(config)
-    state = {name: tensor.detach().to("cpu", torch.float32) for name, tensor in dit.state_dict().items()}
-    in_channels = {
-        name.removeprefix("emb_in.").removesuffix(".weight"): tensor.shape[1]
-        for name, tensor in state.items()
-        if name.startswith("emb_in.")
-    }
     with torch.device("meta"):
-        model = inf.BF16InferenceDiT(in_channels, dims)
-    model.load_state_dict(state, strict=True, assign=True)
+        model = inf.BF16InferenceDiT(dict(in_channels), prepared_dims(config))
     model._pack_for_inference()
     return model.eval()
 

@@ -107,6 +107,7 @@ def test_openvino_environment_pins_the_same_flux_action_without_natten_or_cuda()
         "flux3_ov_infer.py",
         "flux3_ov_model.py",
         "flux3_ov_overrides.py",
+        "flux3_ov_weights.py",
     }
 
 
@@ -459,3 +460,187 @@ def test_worker_compile_config_defaults_and_overflow_guard(infer_worker: types.M
     }
     with pytest.raises(ValueError, match="precision"):
         infer_worker.compile_config("GPU", inference_precision="int8")
+
+
+# ------------------------------------------------------------------------------- export weight stages
+@pytest.fixture
+def weights_io(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    monkeypatch.syspath_prepend(str(_OV_WORKER))
+    monkeypatch.delitem(sys.modules, "flux3_ov_weights", raising=False)
+    import flux3_ov_weights
+
+    return flux3_ov_weights
+
+
+def _prepared_names(depth: int = 2, joint_depth: int = 3) -> list[str]:
+    """Parameter names of upstream's packed ``BF16InferenceDiT`` (streams video, video_cond, action, action_cond)."""
+    streams = ("action", "action_cond", "video", "video_cond")
+    block = ("in_proj_weight", "attn_out.weight", "mlp_out.weight", "norm.query_norm.scale", "norm.key_norm.scale")
+    names = [f"emb_in.{name}.weight" for name in streams]
+    names += [
+        "txt_in.weight",
+        *(f"{mlp}.{layer}.weight" for mlp in ("time_in", "vector_in") for layer in ("in_layer", "out_layer")),
+    ]
+    names += [
+        f"{group}.{name}.lin.weight"
+        for group in ("early_stream_modulations", "single_stream_modulations")
+        for name in (*streams, "txt")
+    ]
+    names += [
+        f"content_mode_blocks.{name}.{index}.{part}" for name in streams for index in range(depth) for part in block
+    ]
+    names += [f"txt_mode_blocks.{index}.{part}" for index in range(depth) for part in block]
+    names += [f"single_blocks.{index}.{part}" for index in range(joint_depth) for part in block]
+    names += [
+        f"final_layer.{name}.{part}"
+        for name in ("action", "video")
+        for part in ("linear.weight", "adaLN_modulation.1.weight")
+    ]
+    return names
+
+
+def test_graph_parameters_split_the_prepared_dit_between_the_three_graphs(weights_io: types.ModuleType) -> None:
+    names = _prepared_names()
+    selected = {
+        graph: set(weights_io.graph_parameters(names, graph, "action"))
+        for graph in ("dit_text", "dit_observation", "dit_step")
+    }
+
+    assert set().union(*selected.values()) == set(names)
+    # Only the timestep embedder is read by two graphs (the text graph embeds timestep 0).
+    assert selected["dit_text"] & selected["dit_step"] == {name for name in names if name.startswith("time_in.")}
+    assert not selected["dit_text"] & selected["dit_observation"]
+    assert not selected["dit_observation"] & selected["dit_step"]
+    assert "content_mode_blocks.video_cond.1.in_proj_weight" in selected["dit_observation"]
+    assert "content_mode_blocks.video.1.in_proj_weight" in selected["dit_step"]
+    assert "early_stream_modulations.action_cond.lin.weight" in selected["dit_text"]
+    assert "early_stream_modulations.action.lin.weight" in selected["dit_step"]
+    # Stream names are matched whole: "action" does not select the "action_cond" stream.
+    assert not any("action_cond" in name for name in selected["dit_step"])
+    with pytest.raises(ValueError, match="not a DiT graph"):
+        weights_io.graph_prefixes("vae_encoder", "action")
+
+
+def test_storage_dtype_keeps_the_checkpoint_precision_for_compressed_formats(weights_io: types.ModuleType) -> None:
+    assert weights_io.storage_dtype("int8_asym", torch.bfloat16) == torch.bfloat16
+    assert weights_io.storage_dtype("int4_sym", torch.float32) == torch.float32
+    assert weights_io.storage_dtype("fp16", torch.bfloat16) == torch.float16
+    assert weights_io.storage_dtype("fp32", torch.bfloat16) == torch.float32
+
+
+def test_parameter_dtype_keeps_scales_and_non_matmul_weights_in_float32(weights_io: types.ModuleType) -> None:
+    half = torch.bfloat16
+    assert weights_io.parameter_dtype("single_blocks.0.in_proj_weight", (21504, 3072), half) == half
+    assert weights_io.parameter_dtype("single_blocks.0.norm.query_norm.scale", (128,), half) == torch.float32
+    assert weights_io.parameter_dtype("time_in.in_layer.weight", (3072, 256), half) == torch.float32
+    final = "final_layer.video.adaLN_modulation.1.weight"
+    assert weights_io.parameter_dtype(final, (6144, 3072), half) == torch.float32
+    assert weights_io.parameter_dtype("final_layer.video.linear.weight", (96, 3072), half) == half
+
+
+class _Block(torch.nn.Module):
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        self.q_proj = torch.nn.Linear(width, width, bias=False)
+        self.k_proj = torch.nn.Linear(width, width, bias=False)
+        self.v_proj = torch.nn.Linear(width, width, bias=False)
+        self.mlp_in = torch.nn.Linear(width, 2 * width, bias=False)
+        self.scale = torch.nn.Parameter(torch.ones(width))
+
+    def pack(self) -> None:  # as upstream pack_input_projection
+        packed = torch.cat((self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.mlp_in.weight))
+        self.in_proj_weight = torch.nn.Parameter(packed, requires_grad=False)
+        del self.q_proj, self.k_proj, self.v_proj, self.mlp_in
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.linear(x * self.scale, self.in_proj_weight)
+
+
+class _Toy(torch.nn.Module):
+    def __init__(self, width: int = 8) -> None:
+        super().__init__()
+        self.emb_in = torch.nn.ModuleDict({"video": torch.nn.Linear(3, width, bias=False)})
+        self.blocks = torch.nn.ModuleList(_Block(width) for _ in range(2))
+
+
+def _toy_checkpoint(path: Path, dtype: torch.dtype) -> dict[str, torch.Tensor]:
+    from safetensors.torch import save_file
+
+    torch.manual_seed(0)
+    state = {key: value.to(dtype) for key, value in _Toy().state_dict().items()}
+    for key, value in state.items():
+        state[key] = value + 0.01 * torch.randn_like(value.float()).to(dtype)  # scales differ from 1
+    save_file({f"dit.{key}": value for key, value in state.items()} | {"dit.step": torch.tensor([3])}, str(path))
+    return state
+
+
+def test_checkpoint_weights_read_packed_projections_at_the_requested_dtype(
+    weights_io: types.ModuleType, tmp_path: Path
+) -> None:
+    state = _toy_checkpoint(tmp_path / "model.safetensors", torch.bfloat16)
+    weights = weights_io.CheckpointWeights(tmp_path / "model.safetensors")
+
+    assert weights.dtype() == torch.bfloat16  # integer tensors are ignored
+    assert weights.in_channels() == {"video": 3}
+    assert "blocks.0.q_proj.weight" in weights.keys()
+    packed = weights.tensor("blocks.1.in_proj_weight", torch.bfloat16)
+    parts = [state[f"blocks.1.{name}.weight"] for name in ("q_proj", "k_proj", "v_proj", "mlp_in")]
+    assert torch.equal(packed, torch.cat(parts))
+    assert weights.tensor("blocks.1.scale", torch.float16).dtype == torch.float16
+
+
+def test_weight_slots_load_upcast_and_free_per_graph(weights_io: types.ModuleType, tmp_path: Path) -> None:
+    state = _toy_checkpoint(tmp_path / "model.safetensors", torch.bfloat16)
+    weights = weights_io.CheckpointWeights(tmp_path / "model.safetensors")
+    with torch.device("meta"):
+        model = _Toy()
+    for block in model.blocks:
+        block.pack()
+    slots = weights_io.WeightSlots(model)
+
+    assert set(slots.names) == {
+        "emb_in.video.weight",
+        *(f"blocks.{i}.{p}" for i in (0, 1) for p in ("scale", "in_proj_weight")),
+    }
+    assert slots.loaded_bytes() == 0
+    assert not any(param.is_meta for param in model.parameters())
+    slots.load(weights, ["blocks.0.in_proj_weight", "blocks.0.scale"], torch.bfloat16)
+    assert slots.loaded_bytes() == 5 * 8 * 8 * 2 + 8 * 4  # bfloat16 matrix, float32 scale, nothing else
+
+    x = torch.randn(2, 8)
+    expected = torch.nn.functional.linear(
+        x * state["blocks.0.scale"].float(),
+        torch.cat([state[f"blocks.0.{name}.weight"] for name in ("q_proj", "k_proj", "v_proj", "mlp_in")]).float(),
+    )
+    with torch.no_grad():
+        got = model.blocks[0](x)
+    assert got.dtype == torch.float32  # computed in float32 from bfloat16 storage
+    torch.testing.assert_close(got, expected)
+    with pytest.raises(RuntimeError, match=r"blocks\.1\.scale.*does not load it"):
+        model.blocks[1](x)
+
+    slots.unload(["blocks.0.in_proj_weight"])
+    assert slots.loaded_bytes() == 8 * 4
+    slots.unload()
+    assert slots.loaded_bytes() == 0
+
+
+def test_weight_slots_reject_checkpoint_shape_mismatches(weights_io: types.ModuleType, tmp_path: Path) -> None:
+    _toy_checkpoint(tmp_path / "model.safetensors", torch.float32)
+    weights = weights_io.CheckpointWeights(tmp_path / "model.safetensors")
+    with torch.device("meta"):
+        model = _Toy(width=4)  # narrower than the checkpoint
+    for block in model.blocks:
+        block.pack()
+    slots = weights_io.WeightSlots(model)
+    with pytest.raises(ValueError, match="checkpoint shape"):
+        slots.load(weights, ["blocks.0.scale"], torch.float32)
+
+
+def test_replay_returns_recorded_outputs_in_order(weights_io: types.ModuleType) -> None:
+    first, second = {"x": torch.zeros(1)}, {"x": torch.ones(1)}
+    run = weights_io.replay({"dit_text": [first, second]}, "dit_text")
+    assert run({}) is first
+    assert run({}) is second
+    with pytest.raises(RuntimeError, match="more often"):
+        run({})

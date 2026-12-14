@@ -3,25 +3,36 @@
 
 """Export a FLUX 3 standalone policy to OpenVINO IRs inside the OpenVINO worker environment.
 
-Handler ``flux3_ov_export:export`` of the plugin's ``openvino`` environment. Loads the checkpoint with
-upstream ``FluxActionPolicy`` on the CPU, applies :mod:`flux3_ov_overrides`, records the exact tensors a
-prediction feeds the prepared DiT (by running upstream's own prediction path once on a synthetic
-observation), and exports the four graphs of :mod:`flux3_ov_model` with those shapes. The OpenVINO outputs
-are then checked against the float32 PyTorch graphs, graph by graph and for one whole action chunk.
+Handler ``flux3_ov_export:export`` of the plugin's ``openvino`` environment. Builds upstream
+``FluxActionPolicy`` with its DiT on the meta device, applies :mod:`flux3_ov_overrides`, records the exact
+tensors a prediction feeds the prepared DiT (by running upstream's own prediction path on a synthetic
+observation), and exports the four graphs of :mod:`flux3_ov_model` with those shapes.
+
+Memory: the export works one graph at a time and never holds the DiT in float32 or in full. Each DiT graph
+loads only its own weights from ``model.safetensors`` at the checkpoint's precision (``fp16``/``fp32``
+packages: at that precision) and upcasts them inside the graph (:mod:`flux3_ov_weights`); its PyTorch
+reference outputs are computed, the graph is converted, compressed and saved, its weights are freed, and only
+then is the saved IR compiled to compare it with those outputs. The reference prediction and the whole-chunk
+check run in two passes (text and observation graphs up to the first denoising step, then the step graph
+with their outputs replayed), so peak memory is set by the step graph alone (about 3 bytes per parameter of
+a bfloat16 checkpoint for ``int8_asym``). Peak RSS per stage is recorded in ``openvino.json``.
 Imports nothing from ``physicalai``.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import flux3_ov_model as graphs
 import flux3_ov_overrides as overrides
+import flux3_ov_weights as weights_io
 
 WEIGHT_FORMATS = ("int8_asym", "int4_sym", "fp16", "fp32")
 VAE_WEIGHT_FORMATS = ("fp16", "int8_asym", "fp32")
@@ -34,6 +45,7 @@ _SAMPLER_KEYS = frozenset({
     "guidance_scale_action",
 })
 _CAPTION = "pick up the object and place it in the bin"
+_F32 = {"INFERENCE_PRECISION_HINT": "f32"}
 
 
 def export(
@@ -124,87 +136,65 @@ def _export(  # ruff: ignore[too-many-locals]
     vae_weights: str,
     verify_device: str | None,
 ) -> dict[str, Any]:
-    import openvino as ov
     import torch
+    from flux_action.config import PolicyConfig
     from flux_action.models.text_encoder import CTX_DIM, MockTextEncoder
-    from flux_action.models.video_vae import load_video_vae
-    from flux_action.policy import FluxActionPolicy
+    from flux_action.policy import FluxActionPolicy, _verify_policy_manifest  # ruff: ignore[import-private-name]
 
     started = time.monotonic()
+    memory: dict[str, float] = {}
     config_name = "config.native.json" if (model_dir / "config.native.json").is_file() else "config.json"
     raw_config = json.loads((model_dir / config_name).read_text(encoding="utf-8"))
     vae_spec = video_vae_id or raw_config.get("video_vae_id")
     if not vae_spec:
         msg = "The checkpoint names no video_vae_id; pass video_vae_id to the export."
         raise ValueError(msg)
-    vae_module = load_video_vae(vae_spec, compile_model=False).module.float().eval()
+    _verify_policy_manifest(model_dir, config_name)  # what FluxActionPolicy.from_pretrained checks
+    checkpoint = weights_io.CheckpointWeights(model_dir / "model.safetensors")
+    vae_module = _load_vae_encoder(vae_spec)
     context_dim = int(raw_config.get("dit_config", {}).get("context_in_dim", CTX_DIM))
-    # The export needs no text encoder: contexts are inputs, and a stand-in gives them their shapes.
-    policy = FluxActionPolicy.from_pretrained(
-        model_dir,
+    # The PyTorch DiT is never materialized: the policy keeps it on the meta device (as from_pretrained does
+    # before loading) and each graph below loads only its own weights. The export needs no text encoder
+    # either: contexts are inputs, and a stand-in gives them their shapes.
+    policy = FluxActionPolicy(
+        PolicyConfig(**raw_config),
         video_vae=graphs.Float32VideoVAE(vae_module),
         text_encoder=MockTextEncoder(context_dim),
-        device="cpu",
-    )
+        _restore=True,
+    ).eval()
     for key, value in sampler.items():
         if key in _SAMPLER_KEYS and value is not None:
             setattr(policy.config, key, value)
     policy.config.single_frame_encode = True
-    dit = graphs.prepared_dit(policy.dit, policy.config)
     rope = graphs.rope_embedder(policy.config)
-    policy.dit = dit
-    policy.dtype_ = torch.float32
     action_key = f"x_{policy.modality}"
-
+    policy.dit = _graph_dit({}, rope, action_key)  # its host anchor places the solver state on the CPU
+    policy.dtype_ = torch.float32
     captured = _capture_sample_inputs(policy, frame_hw)
-    modules = {
-        graphs.DIT_TEXT: graphs.TextGraph(dit),
-        graphs.DIT_OBSERVATION: graphs.ObservationGraph(dit),
-        graphs.DIT_STEP: graphs.StepGraph(dit),
-        graphs.VAE_ENCODER: graphs.VaeEncoderGraph(vae_module),
-    }
-    feeds: dict[str, dict[str, torch.Tensor]] = {}
+    memory["capture"] = weights_io.peak_rss_gb()
 
-    def recorded(name: str) -> graphs.GraphRunner:
-        run = graphs.torch_runner(modules[name], graphs.GRAPH_IO[name])
-
-        def record(feed: Any) -> dict[str, torch.Tensor]:
-            feeds.setdefault(name, {key: value.clone() for key, value in feed.items()})
-            return run(feed)
-
-        return record
-
-    policy.dit = graphs.PreparedGraphDiT(
-        text=recorded(graphs.DIT_TEXT),
-        observation=recorded(graphs.DIT_OBSERVATION),
-        step=recorded(graphs.DIT_STEP),
-        rope=rope,
-        action_key=action_key,
-    )
-    policy._prepared_text_cache.clear()
-    reference = graphs.sample_prepared(policy, **_clone(captured))
+    run = _Run(policy, captured, rope, action_key, out, verify_device, {}, {}, memory)
     canvas_hw = tuple(policy.config.canvas_hw)
     generator = torch.Generator().manual_seed(0)
-    feeds[graphs.VAE_ENCODER] = {"frame": torch.rand(1, 3, *canvas_hw, generator=generator) * 2 - 1}
+    vae_feed = {"frame": torch.rand(1, 3, *canvas_hw, generator=generator) * 2 - 1}
+    policy.frozen.video_vae = None  # the observations are encoded; the reference passes reuse their latents
+    _export_graph(
+        run,
+        graphs.VAE_ENCODER,
+        graphs.VaeEncoderGraph(vae_module),
+        {graphs.VAE_ENCODER: vae_feed},
+        vae_weights,
+    )
+    del vae_module
+    weights_io.release_memory()
+    memory[graphs.VAE_ENCODER] = weights_io.peak_rss_gb()
 
-    ir: dict[str, dict[str, Any]] = {}
-    for name in graphs.GRAPHS:
-        model = _convert(modules[name], feeds[name], graphs.GRAPH_IO[name])
-        model = _compress(model, vae_weights if name == graphs.VAE_ENCODER else weights)
-        # Weights are compressed explicitly; keep every other constant (sinusoid frequencies, norms) float32.
-        ov.save_model(model, out / f"{name}.xml", compress_to_fp16=_fp16_on_save(name, weights, vae_weights))
-        ir[name] = {
-            "xml": f"{name}.xml",
-            "inputs": {port.get_any_name(): list(port.get_partial_shape().to_shape()) for port in model.inputs},
-            "outputs": [port.get_any_name() for port in model.outputs],
-        }
-        del model
+    reference, step_feed = _export_dit(run, checkpoint, weights_io.storage_dtype(weights, checkpoint.dtype()), weights)
     (out / "config.json").write_text(json.dumps(raw_config, indent=2) + "\n", encoding="utf-8")
 
-    step_feed = feeds[graphs.DIT_STEP]
     metadata: dict[str, Any] = {
         "format_version": 1,
-        "graphs": ir,
+        "graphs": run.ir,
         "weights": {"dit": weights, "vae_encoder": vae_weights},
         "shapes": {
             "canvas_hw": list(canvas_hw),
@@ -219,20 +209,203 @@ def _export(  # ruff: ignore[too-many-locals]
         "export_seconds": None,
     }
     if verify_device is not None:
-        metadata["verification"] = _verify(
-            out,
-            feeds,
-            modules,
-            policy,
-            captured,
-            reference,
-            rope,
-            action_key,
-            verify_device,
-        )
+        metadata["verification"] = {
+            "device": verify_device,
+            "inference_precision": "f32",
+            "graphs": run.checks,
+            "chunk": _verify_chunk(run, reference),
+        }
+        memory["verification"] = weights_io.peak_rss_gb()
+    metadata["export_memory"] = {
+        "checkpoint_dtype": str(checkpoint.dtype()).removeprefix("torch."),
+        "peak_rss_gb": memory,
+    }
     metadata["export_seconds"] = round(time.monotonic() - started, 1)
     (out / METADATA_FILE).write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     return metadata
+
+
+@dataclasses.dataclass
+class _Run:
+    """State shared by the export's stages."""
+
+    policy: Any  # FluxActionPolicy whose DiT is swapped per stage
+    captured: dict[str, Any]  # _sample_prepared arguments of the synthetic prediction
+    rope: Any
+    action_key: str
+    out: Path
+    verify_device: str | None
+    ir: dict[str, dict[str, Any]]
+    checks: dict[str, dict[str, Any]]  # verification statistics per checked feed
+    memory: dict[str, float]
+
+
+def _export_dit(run: _Run, checkpoint: weights_io.CheckpointWeights, dtype: Any, weights: str) -> tuple[Any, Any]:
+    """Export the three DiT graphs in two weight stages (text + observation, then step).
+
+    Returns:
+        The PyTorch float32 reference prediction and the step graph's first feed.
+
+    Raises:
+        RuntimeError: If some prepared-DiT parameter belongs to no graph (upstream layout changed).
+    """
+    model = graphs.prepared_dit(run.policy.config, checkpoint.in_channels())
+    slots = weights_io.WeightSlots(model)
+    dit_graphs = (graphs.DIT_TEXT, graphs.DIT_OBSERVATION, graphs.DIT_STEP)
+    names = {name: weights_io.graph_parameters(slots.names, name, model.action) for name in dit_graphs}
+    unused = sorted(set(slots.names).difference(*names.values()))
+    if unused:
+        msg = f"No graph reads the prepared DiT parameters {unused[:5]}...: the upstream layout changed."
+        raise RuntimeError(msg)
+    modules = {
+        graphs.DIT_TEXT: graphs.TextGraph(model),
+        graphs.DIT_OBSERVATION: graphs.ObservationGraph(model),
+        graphs.DIT_STEP: graphs.StepGraph(model),
+    }
+    early = (graphs.DIT_TEXT, graphs.DIT_OBSERVATION)
+
+    # Stage 1: text and observation weights; the reference prediction runs up to its first denoising step.
+    for name in early:
+        slots.load(checkpoint, names[name], dtype)
+    feeds, outputs = _first_pass(
+        run,
+        {name: graphs.torch_runner(modules[name], graphs.GRAPH_IO[name]) for name in early},
+    )
+    for name in early:
+        _export_graph(
+            run,
+            name,
+            modules[name],
+            {name: feeds[name]},
+            weights,
+            release=partial(slots.unload, names[name]),
+        )
+    weights_io.release_memory()
+    run.memory["+".join(early)] = weights_io.peak_rss_gb()
+
+    # Stage 2: step weights; the reference prediction replays the recorded text/observation outputs.
+    slots.load(checkpoint, names[graphs.DIT_STEP], dtype)
+    step = graphs.torch_runner(modules[graphs.DIT_STEP], graphs.GRAPH_IO[graphs.DIT_STEP])
+    reference, step_feed = _second_pass(run, outputs, step)
+    # The step graph is also checked with committed (RTC) action tokens, which take the timestep-0 modulation.
+    committed = step_feed["action_committed"].clone()
+    committed[:, : max(1, committed.shape[1] // 4)] = 1.0
+    _export_graph(
+        run,
+        graphs.DIT_STEP,
+        modules[graphs.DIT_STEP],
+        {graphs.DIT_STEP: step_feed, f"{graphs.DIT_STEP}[committed]": {**step_feed, "action_committed": committed}},
+        weights,
+        release=partial(slots.unload, names[graphs.DIT_STEP]),
+    )
+    weights_io.release_memory()
+    run.memory[graphs.DIT_STEP] = weights_io.peak_rss_gb()
+    return reference, step_feed
+
+
+def _load_vae_encoder(spec: str) -> Any:
+    """The video VAE (``ViTNormInference``) in float32 without its decoder, which inference never runs.
+
+    Returns:
+        The float32 module.
+    """
+    from flux_action.models.video_vae import load_video_vae
+
+    module = load_video_vae(spec, compile_model=False).module
+    del module.model.decoder
+    weights_io.release_memory()
+    return module.float().eval()
+
+
+def _graph_dit(runners: dict[str, graphs.GraphRunner], rope: Any, action_key: str) -> graphs.PreparedGraphDiT:
+    def missing(_feed: Any) -> dict[str, Any]:
+        msg = "this DiT graph is not available at this stage of the export"
+        raise RuntimeError(msg)
+
+    return graphs.PreparedGraphDiT(
+        text=runners.get(graphs.DIT_TEXT, missing),
+        observation=runners.get(graphs.DIT_OBSERVATION, missing),
+        step=runners.get(graphs.DIT_STEP, missing),
+        rope=rope,
+        action_key=action_key,
+    )
+
+
+class _FirstStepReachedError(Exception):
+    """Ends the first pass of a staged prediction at its first denoising step."""
+
+
+def _first_pass(
+    run: _Run,
+    runners: dict[str, graphs.GraphRunner],
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Run the captured prediction with the text and observation graphs up to its first denoising step.
+
+    The text and observation phases all run before the first step (for the caption and, with CFG, the
+    empty caption), so a second pass can replay their outputs with only the step graph loaded.
+
+    Returns:
+        The first feed of each graph and every output of each graph, in call order.
+
+    Raises:
+        RuntimeError: If the prediction finished without calling the step graph.
+    """
+    feeds: dict[str, dict[str, Any]] = {}
+    outputs: dict[str, list[dict[str, Any]]] = {name: [] for name in runners}
+
+    def recorded(name: str) -> graphs.GraphRunner:
+        run = runners[name]
+
+        def record(feed: Any) -> dict[str, Any]:
+            feeds.setdefault(name, {key: value.clone() for key, value in feed.items()})
+            result = run(feed)
+            outputs[name].append(result)
+            return result
+
+        return record
+
+    def stop(_feed: Any) -> dict[str, Any]:
+        raise _FirstStepReachedError
+
+    run.policy.dit = _graph_dit(
+        {**{name: recorded(name) for name in runners}, graphs.DIT_STEP: stop},
+        run.rope,
+        run.action_key,
+    )
+    run.policy._prepared_text_cache.clear()
+    try:
+        graphs.sample_prepared(run.policy, **_clone(run.captured))
+    except _FirstStepReachedError:
+        return feeds, outputs
+    msg = "the prediction finished without a denoising step"
+    raise RuntimeError(msg)
+
+
+def _second_pass(
+    run: _Run,
+    outputs: dict[str, list[dict[str, Any]]],
+    step: graphs.GraphRunner,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run the whole captured prediction with *step*, replaying the first pass's text/observation outputs.
+
+    Returns:
+        The denoised streams and the step graph's first feed.
+    """
+    feed: dict[str, Any] = {}
+
+    def record(values: Any) -> dict[str, Any]:
+        if not feed:
+            feed.update({key: value.clone() for key, value in values.items()})
+        return step(values)
+
+    run.policy.dit = _graph_dit(
+        {**{name: weights_io.replay(outputs, name) for name in outputs}, graphs.DIT_STEP: record},
+        run.rope,
+        run.action_key,
+    )
+    run.policy._prepared_text_cache.clear()
+    chunk = graphs.sample_prepared(run.policy, **_clone(run.captured))
+    return chunk, feed
 
 
 def _capture_sample_inputs(policy: Any, frame_hw: tuple[int, int]) -> dict[str, Any]:
@@ -339,60 +512,73 @@ def _compress(model: Any, weights: str) -> Any:
     )
 
 
-def _fp16_on_save(name: str, weights: str, vae_weights: str) -> bool:
-    # The DiT keeps float32 constants unless fp16 weights were asked for; the VAE's in-graph RoPE tables are
-    # constant-folded from small positions, so fp16 costs it nothing measurable.
-    return (vae_weights if name == graphs.VAE_ENCODER else weights) == "fp16"
-
-
-def _verify(
-    out: Path,
+def _export_graph(
+    run: _Run,
+    name: str,
+    module: Any,
     feeds: dict[str, dict[str, Any]],
-    modules: dict[str, Any],
-    policy: Any,
-    captured: dict[str, Any],
-    reference: dict[str, Any],
-    rope: Any,
-    action_key: str,
-    device: str,
-) -> dict[str, Any]:
-    """Compare the saved IRs with the float32 PyTorch graphs on *device* (float32 inference precision).
+    weights: str,
+    *,
+    release: Any = None,
+) -> None:
+    """Convert, compress and save one graph (into ``run.ir``), then compare the saved IR with PyTorch float32.
+
+    *feeds* maps check labels to graph inputs; the first feed also fixes the static shapes. The PyTorch
+    outputs are computed first, so *release* (which frees the graph's PyTorch weights) runs before the IR is
+    compiled for the comparison (statistics into ``run.checks``): the graph's weights are never held twice in
+    full precision.
+    """
+    import openvino as ov
+
+    io = graphs.GRAPH_IO[name]
+    out, verify_device = run.out, run.verify_device
+    wants = {label: graphs.torch_runner(module, io)(feed) for label, feed in feeds.items()} if verify_device else {}
+    model = _convert(module, next(iter(feeds.values())), io)
+    model = _compress(model, weights)
+    # Weights are compressed explicitly; keep every other constant (sinusoid frequencies, norms) float32.
+    ov.save_model(model, out / f"{name}.xml", compress_to_fp16=weights == "fp16")
+    run.ir[name] = {
+        "xml": f"{name}.xml",
+        "inputs": {port.get_any_name(): list(port.get_partial_shape().to_shape()) for port in model.inputs},
+        "outputs": [port.get_any_name() for port in model.outputs],
+    }
+    del model
+    if release is not None:
+        release()
+    weights_io.release_memory()
+    if verify_device is None:
+        return
+    compiled = graphs.openvino_runner(ov.Core().compile_model(out / f"{name}.xml", verify_device, _F32), io)
+    for label, want in wants.items():
+        got = compiled(feeds[label])
+        run.checks[label] = {key: _stats(got[key], value) for key, value in want.items()}
+    del compiled
+    weights_io.release_memory()
+
+
+def _verify_chunk(run: _Run, reference: dict[str, Any]) -> dict[str, Any]:
+    """One whole action chunk through the saved DiT IRs (float32), against the PyTorch reference.
+
+    Staged like the reference: the text and observation IRs are compiled for the first pass and released
+    before the step IR is compiled.
 
     Returns:
-        Per-graph and whole-chunk error statistics.
+        Error statistics per denoised stream.
     """
     import openvino as ov
 
     core = ov.Core()
-    precision = {"INFERENCE_PRECISION_HINT": "f32"}
-    runners = {}
-    report: dict[str, Any] = {"device": device, "inference_precision": "f32", "graphs": {}}
-    for name in graphs.GRAPHS:
-        compiled = core.compile_model(out / f"{name}.xml", device, precision)
-        runners[name] = graphs.openvino_runner(compiled, graphs.GRAPH_IO[name])
-        want = graphs.torch_runner(modules[name], graphs.GRAPH_IO[name])(feeds[name])
-        got = runners[name](feeds[name])
-        report["graphs"][name] = {key: _stats(got[key], want[key]) for key in want}
-    # The step graph once more with committed (RTC) action tokens, which take the timestep-0 modulation.
-    feed = dict(feeds[graphs.DIT_STEP])
-    committed = feed["action_committed"].clone()
-    committed[:, : max(1, committed.shape[1] // 4)] = 1.0
-    feed["action_committed"] = committed
-    want = graphs.torch_runner(modules[graphs.DIT_STEP], graphs.GRAPH_IO[graphs.DIT_STEP])(feed)
-    got = runners[graphs.DIT_STEP](feed)
-    report["graphs"][f"{graphs.DIT_STEP}[committed]"] = {key: _stats(got[key], want[key]) for key in want}
 
-    policy.dit = graphs.PreparedGraphDiT(
-        text=runners[graphs.DIT_TEXT],
-        observation=runners[graphs.DIT_OBSERVATION],
-        step=runners[graphs.DIT_STEP],
-        rope=rope,
-        action_key=action_key,
-    )
-    policy._prepared_text_cache.clear()
-    chunk = graphs.sample_prepared(policy, **_clone(captured))
-    report["chunk"] = {key: _stats(chunk[key], reference[key]) for key in reference}
-    return report
+    def compiled(name: str) -> graphs.GraphRunner:
+        model = core.compile_model(run.out / f"{name}.xml", run.verify_device, _F32)
+        return graphs.openvino_runner(model, graphs.GRAPH_IO[name])
+
+    _, outputs = _first_pass(run, {name: compiled(name) for name in (graphs.DIT_TEXT, graphs.DIT_OBSERVATION)})
+    weights_io.release_memory()
+    chunk, _ = _second_pass(run, outputs, compiled(graphs.DIT_STEP))
+    run.policy.dit = _graph_dit({}, run.rope, run.action_key)
+    weights_io.release_memory()
+    return {key: _stats(chunk[key], reference[key]) for key in reference}
 
 
 def _stats(got: Any, want: Any) -> dict[str, float]:
