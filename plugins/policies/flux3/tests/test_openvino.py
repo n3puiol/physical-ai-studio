@@ -644,3 +644,16 @@ def test_replay_returns_recorded_outputs_in_order(weights_io: types.ModuleType) 
     assert run({}) is second
     with pytest.raises(RuntimeError, match="more often"):
         run({})
+
+
+def test_worker_reports_its_resident_memory(infer_worker: types.ModuleType) -> None:
+    report = infer_worker.InferenceServer().memory(None)
+    if Path("/proc/self/status").is_file():
+        assert 0 < report["rss_gb"] <= report["peak_rss_gb"]
+
+
+def test_worker_times_wrapped_calls_with_any_arguments(infer_worker: types.ModuleType) -> None:
+    server = infer_worker.InferenceServer()
+    timed = server._timed("text_encoder", lambda caption, **kwargs: (caption, kwargs))
+    assert timed("pick", fixed_length=320) == ("pick", {"fixed_length": 320})
+    assert server.timings(None)["text_encoder"]["calls"] == 1

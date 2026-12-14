@@ -165,6 +165,9 @@ class InferenceServer:
 
         # The text encoder stays in PyTorch on the CPU; contexts are cached per caption.
         text_encoder = load_text_encoder(text_encoder_id or config.text_encoder_id)
+        for method in ("forward_bucketed", "forward_bucketed_batch"):  # the calls text_contexts() makes
+            if hasattr(text_encoder, method):
+                setattr(text_encoder, method, self._timed("text_encoder", getattr(text_encoder, method)))
         policy = FluxActionPolicy(
             config,
             video_vae=graphs.GraphVideoVAE(self._timed("vae_encoder", runners[graphs.VAE_ENCODER])),
@@ -281,10 +284,31 @@ class InferenceServer:
             self._timings.clear()
         return report
 
-    def _timed(self, name: str, run: graphs.GraphRunner) -> graphs.GraphRunner:
-        def timed(feed: Any) -> Any:
+    def memory(  # ruff: ignore[no-self-use]
+        self,
+        ctx: Any,  # ruff: ignore[unused-method-argument]
+    ) -> dict[str, float]:
+        """Resident memory of the worker process (Linux ``/proc/self/status``), in GiB.
+
+        On integrated GPUs the device allocations live in system memory but may not count as resident.
+
+        Returns:
+            ``{"rss_gb", "peak_rss_gb"}`` (empty where ``/proc`` is unavailable).
+        """
+        fields = {"VmRSS": "rss_gb", "VmHWM": "peak_rss_gb"}
+        report: dict[str, float] = {}
+        status = Path("/proc/self/status")
+        if status.is_file():
+            for line in status.read_text(encoding="utf-8").splitlines():
+                key, _, value = line.partition(":")
+                if key in fields:
+                    report[fields[key]] = round(int(value.split()[0]) / 2**20, 2)  # kB
+        return report
+
+    def _timed(self, name: str, run: Any) -> Any:
+        def timed(*args: Any, **kwargs: Any) -> Any:
             started = time.perf_counter()
-            result = run(feed)
+            result = run(*args, **kwargs)
             self._timings.setdefault(name, []).append(time.perf_counter() - started)
             return result
 
