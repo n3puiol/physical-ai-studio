@@ -107,6 +107,7 @@ def test_openvino_environment_pins_the_same_flux_action_without_natten_or_cuda()
         "flux3_ov_infer.py",
         "flux3_ov_model.py",
         "flux3_ov_overrides.py",
+        "flux3_ov_precision.py",
         "flux3_ov_weights.py",
     }
 
@@ -657,3 +658,40 @@ def test_worker_times_wrapped_calls_with_any_arguments(infer_worker: types.Modul
     timed = server._timed("text_encoder", lambda caption, **kwargs: (caption, kwargs))
     assert timed("pick", fixed_length=320) == ("pick", {"fixed_length": 320})
     assert server.timings(None)["text_encoder"]["calls"] == 1
+
+
+# ------------------------------------------------------------------------------- float16 overflow guard
+def test_residual_stream_ops_are_kept_float32_after_saving(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    ov = pytest.importorskip("openvino")
+    from openvino import opset13 as ops
+
+    monkeypatch.syspath_prepend(str(_OV_WORKER))
+    monkeypatch.delitem(sys.modules, "flux3_ov_precision", raising=False)
+    import flux3_ov_precision
+
+    hidden = 8
+    rng = np.random.default_rng(0)
+    x = ops.parameter([1, 4, hidden], np.float32, name="x")
+    gate = ops.parameter([1, 1, hidden], np.float32, name="gate")
+    stream = x
+    for block in range(2):  # pre-norm blocks: x + gate * linear((1 + scale) * norm(x))
+        normalized = ops.mvn(stream, np.array([-1]), True, 1e-6, "inside_sqrt")
+        modulated = ops.multiply(normalized, ops.constant(rng.random((1, 1, hidden), dtype=np.float32)))
+        modulated.set_friendly_name(f"modulated{block}")
+        projected = ops.matmul(modulated, ops.constant(rng.random((hidden, hidden), dtype=np.float32)), False, False)
+        projected.set_friendly_name(f"projected{block}")
+        gated = ops.multiply(gate, projected)
+        gated.set_friendly_name(f"gated{block}")
+        stream = ops.add(stream, gated)
+        stream.set_friendly_name(f"residual{block}")
+    model = ov.Model([ops.result(stream)], [x, gate])
+
+    assert flux3_ov_precision.keep_residual_stream_f32(model, hidden) == 6  # 2 norms, 2 adds, 2 gates
+    ov.save_model(model, tmp_path / "toy.xml")
+    keep = {
+        op.get_friendly_name()
+        for op in ov.Core().read_model(tmp_path / "toy.xml").get_ordered_ops()
+        if "DisablePrecisionConversion_0" in op.get_rt_info()
+    }
+    assert {"residual0", "residual1", "gated0", "gated1"} <= keep
+    assert not keep & {"modulated0", "modulated1", "projected0", "projected1"}  # matmuls and their inputs: f16

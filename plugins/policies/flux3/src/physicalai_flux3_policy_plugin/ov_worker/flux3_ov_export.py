@@ -32,6 +32,7 @@ from typing import Any
 
 import flux3_ov_model as graphs
 import flux3_ov_overrides as overrides
+import flux3_ov_precision as precision
 import flux3_ov_weights as weights_io
 
 WEIGHT_FORMATS = ("int8_asym", "int4_sym", "fp16", "fp32")
@@ -205,6 +206,8 @@ def _export(  # ruff: ignore[too-many-locals]
             "action_cond_tokens": int(step_feed["action_cond_encoded"].shape[1]),
         },
         "inference_profile": policy.config.inference_profile,
+        # Ops each graph keeps in float32 under a float16 inference precision (flux3_ov_precision).
+        "float16_guard": {"residual_stream_float32_ops": run.float32_ops},
         "versions": _versions(),
         "export_seconds": None,
     }
@@ -238,6 +241,7 @@ class _Run:
     ir: dict[str, dict[str, Any]]
     checks: dict[str, dict[str, Any]]  # verification statistics per checked feed
     memory: dict[str, float]
+    float32_ops: dict[str, int] = dataclasses.field(default_factory=dict)  # float16 overflow guard per graph
 
 
 def _export_dit(run: _Run, checkpoint: weights_io.CheckpointWeights, dtype: Any, weights: str) -> tuple[Any, Any]:
@@ -535,6 +539,9 @@ def _export_graph(
     wants = {label: graphs.torch_runner(module, io)(feed) for label, feed in feeds.items()} if verify_device else {}
     model = _convert(module, next(iter(feeds.values())), io)
     model = _compress(model, weights)
+    if name != graphs.VAE_ENCODER:  # the DiT's residual stream exceeds float16's range on real weights
+        hidden_size = graphs.prepared_dims(run.policy.config).hidden_size
+        run.float32_ops[name] = precision.keep_residual_stream_f32(model, hidden_size)
     # Weights are compressed explicitly; keep every other constant (sinusoid frequencies, norms) float32.
     ov.save_model(model, out / f"{name}.xml", compress_to_fp16=weights == "fp16")
     run.ir[name] = {
