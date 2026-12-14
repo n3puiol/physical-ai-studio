@@ -9,7 +9,10 @@ reference DiT on CPU), with the video VAE in float32. Use the native worker inte
 CPU) or, without NATTEN, any interpreter with ``flux_action`` (the plugin's pure-PyTorch neighborhood
 attention is installed then)::
 
-    python reference.py POLICY_DIR OBSERVATIONS.npz OUT.npz --seed 7
+    python reference.py POLICY_DIR OBSERVATIONS.npz OUT.npz --seed 7 [--dit-float32]
+
+``--dit-float32`` upcasts a bfloat16 checkpoint's DiT to float32 one parameter at a time (``policy.float()``
+would hold both copies and also upcast the text encoder, which both paths run in bfloat16).
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import resource
 import sys
 import time
 from pathlib import Path
@@ -49,6 +53,8 @@ def main() -> int:
     parser.add_argument("observations", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--dit-float32", action="store_true", help="upcast a bfloat16 DiT to float32")
+    parser.add_argument("--sampler", type=json.loads, default={}, help="JSON sampler settings to apply")
     args = parser.parse_args()
 
     natten = importlib.util.find_spec("natten") is not None
@@ -63,9 +69,18 @@ def main() -> int:
 
     torch.set_num_threads(max(1, torch.get_num_threads()))
     policy = FluxActionPolicy.from_pretrained(args.policy, device="cpu")
+    if args.dit_float32:
+        for module in policy.dit.modules():
+            for name, param in list(module._parameters.items()):
+                if param is not None and param.dtype != torch.float32:
+                    module._parameters[name] = torch.nn.Parameter(param.data.float(), requires_grad=False)
+                    del param
+        policy.set_compute_dtype(None)
     policy.video_vae.module.float()
     policy.frozen.video_vae = _Float32Frames(policy.video_vae)
     policy.config.inference_seed = args.seed
+    for key, value in args.sampler.items():  # e.g. the settings an OpenVINO package was exported with
+        setattr(policy.config, key, value)
     prepared = policy.prepare_inference(compile=False)
     assert not prepared, "expected upstream's float32 reference path on the CPU"
     policy.reset()
@@ -82,8 +97,16 @@ def main() -> int:
         with torch.no_grad():
             actions.append(policy.select_action(batch).float().numpy().reshape(-1))
         seconds.append(time.perf_counter() - started)
+        if (tick + 1) % policy.config.n_action_steps == 0:  # keep finished chunks if a long run stops early
+            np.savez(args.out, actions=np.stack(actions), seconds=np.asarray(seconds))
     np.savez(args.out, actions=np.stack(actions), seconds=np.asarray(seconds))
-    print(json.dumps({"natten": natten, "ticks": len(actions)}))  # ruff: ignore[print]
+    report = {
+        "natten": natten,
+        "ticks": len(actions),
+        "dit_dtype": str(next(policy.dit.parameters()).dtype),
+        "peak_rss_gb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 2),
+    }
+    print(json.dumps(report))  # ruff: ignore[print]
     return 0
 
 
