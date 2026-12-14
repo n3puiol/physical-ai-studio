@@ -320,7 +320,10 @@ def test_export_standalone_requires_manifest_and_allowlists_copied_files(tmp_pat
         engine.Flux3Engine.export(incomplete_standalone, tmp_path / "out-no-manifest", frame_hw=(256, 256))
 
     standalone = _make_standalone(tmp_path / "standalone")
-    (standalone / "config.native.json").write_text("{}", encoding="utf-8")
+    (standalone / "config.native.json").write_text(
+        json.dumps({"camera_keys": ["images.scene", "images.wrist"], "action_dim": 6}),
+        encoding="utf-8",
+    )
     (standalone / "policy_preprocessor.json").write_text("{}", encoding="utf-8")
     (standalone / "secret.txt").write_text("do-not-copy", encoding="utf-8")
     (standalone / "notes.md").write_text("extra", encoding="utf-8")
@@ -334,6 +337,31 @@ def test_export_standalone_requires_manifest_and_allowlists_copied_files(tmp_pat
     assert (model_dir / "policy_preprocessor.json").is_file()
     assert not (model_dir / "secret.txt").exists()
     assert not (model_dir / "notes.md").exists()
+
+
+def test_export_prefers_native_config_over_lerobot_config(tmp_path: Path) -> None:
+    standalone = _make_standalone(tmp_path / "standalone")
+    # Simulate a LeRobot-format config.json paired with a native config.native.json.
+    (standalone / "config.json").write_text(
+        json.dumps({"type": "flux_action", "num_inference_steps": 2, "guidance_scale": 1.0}),
+        encoding="utf-8",
+    )
+    (standalone / "config.native.json").write_text(
+        json.dumps({
+            "action_dim": 6,
+            "n_action_steps": 3,
+            "camera_keys": ["images.scene", "images.wrist"],
+            "num_inference_steps": 8,
+            "guidance_scale": 4.5,
+        }),
+        encoding="utf-8",
+    )
+
+    pkg = engine.Flux3Engine.export(standalone, tmp_path / "pkg", frame_hw=(256, 256))
+    desc = json.loads((pkg / "flux3_action.flux3" / "package.json").read_text(encoding="utf-8"))
+    assert desc["cameras"] == {"images.scene": "scene", "images.wrist": "wrist"}
+    assert desc["sampler"]["num_inference_steps"] == 8
+    assert desc["sampler"]["guidance_scale"] == 4.5
 
 
 def test_export_requires_frame_hw_without_train_config(tmp_path: Path) -> None:
@@ -420,15 +448,81 @@ def test_sampler_allowlist_rejected_in_export_and_adapter(
         Flux3RuntimeAdapter(device="cuda").load(artifact)
 
 
-def test_adapter_device_validation_and_offline_defaults() -> None:
+def test_adapter_device_validation_and_offline_defaults(tmp_path: Path) -> None:
     adapter = Flux3RuntimeAdapter()
     assert adapter.device == "cuda"
+    assert adapter.default_device() == "cuda"
     assert adapter._offline is False
     assert adapter._hub_offline is True
 
+    # Runtime's _detect_device() probes adapters with device="cpu" before calling default_device().
+    probe = Flux3RuntimeAdapter(device="cpu")
+    assert probe.default_device() == "cuda"
+
     for bad_device in ("cpu", "xpu", "mps", "cuda_fake"):
         with pytest.raises(ValueError, match="CUDA"):
-            Flux3RuntimeAdapter(device=bad_device)
+            Flux3RuntimeAdapter(device=bad_device).load(tmp_path)
+
+
+def test_inference_model_auto_device_resolves_to_cuda_and_rejects_explicit_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stubs = _write_worker_stubs(tmp_path / "stubs")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, [str(stubs), os.environ.get("PYTHONPATH")])))
+
+    standalone = _make_standalone(tmp_path / "standalone", camera_keys=["images.wrist"])
+    pkg = engine.Flux3Engine.export(standalone, tmp_path / "pkg", frame_hw=(32, 32))
+
+    with InferenceModel(pkg, interpreter=sys.executable, env_override=_test_env()) as model:
+        assert model.device == "cuda"
+        action = model.select_action({
+            "images": {"wrist": np.zeros((16, 16, 3), dtype=np.uint8)},
+            "state": np.zeros(6, dtype=np.float32),
+            "task": "reach",
+        })
+        assert action.shape == (6,)
+
+    with pytest.raises(ValueError, match="CUDA"):
+        InferenceModel(pkg, device="cpu", interpreter=sys.executable, env_override=_test_env())
+
+
+def test_adapter_synthesizes_mid_gray_tile_for_gray_camera_stream(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from physicalai_flux3_policy_plugin.runtime.adapter import _prepare_images
+
+    wrist = np.full((24, 24, 3), 60, dtype=np.uint8)
+    prepared = _prepare_images(
+        {"images": {"wrist": wrist}},
+        {"images.scene": "gray", "images.wrist": "wrist"},
+    )
+    assert set(prepared) == {"images.scene", "images.wrist"}
+    assert prepared["images.scene"].dtype == np.uint8
+    assert prepared["images.scene"].ndim == 3
+    assert prepared["images.scene"].shape[2] == 3
+    assert np.all(prepared["images.scene"] == 128)
+    np.testing.assert_array_equal(prepared["images.wrist"], wrist)
+
+    stubs = _write_worker_stubs(tmp_path / "stubs")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, [str(stubs), os.environ.get("PYTHONPATH")])))
+    standalone = _make_standalone(tmp_path / "standalone", camera_keys=["images.scene", "images.wrist"])
+    pkg = engine.Flux3Engine.export(
+        standalone,
+        tmp_path / "pkg",
+        cameras={"scene": "gray", "wrist": "observation.images.wrist"},
+        frame_hw=(32, 32),
+    )
+
+    with InferenceModel(pkg, interpreter=sys.executable, env_override=_test_env()) as model:
+        action = model.select_action({
+            "images": {"wrist": wrist},
+            "state": np.ones(6, dtype=np.float32),
+            "task": "pick",
+        })
+        assert action.shape == (6,)
+        assert np.isfinite(action).all()
 
 
 def test_adapter_rejects_path_escape_bad_format_policy_and_env_mismatch(tmp_path: Path) -> None:

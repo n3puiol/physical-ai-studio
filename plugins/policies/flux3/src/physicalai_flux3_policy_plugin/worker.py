@@ -27,6 +27,53 @@ _SAMPLER_KEYS = frozenset({
     "guidance_scale",
     "guidance_scale_action",
 })
+_POLICY_INDEX_KEYS = (
+    ("chunk_size", "chunk_size"),
+    ("action_parameterization", "action_parameterization"),
+    ("absolute_action_dims", "absolute_action_dims"),
+    ("normalization_clip", "clip"),
+)
+
+
+def _eligible_train_episodes(summary: dict[str, Any], index_dir: str | Path, policy: dict[str, Any]) -> int:
+    """Count training episodes that satisfy the policy's history window requirement.
+
+    Returns:
+        Number of eligible training episodes.
+
+    Raises:
+        ValueError: If no training episodes remain eligible.
+    """
+    train_episodes = int(summary["counts"]["train_episodes"])
+    if policy.get("inference_profile") != "history":
+        if train_episodes < 1:
+            msg = "No training episodes remained after indexing the dataset."
+            raise ValueError(msg)
+        return train_episodes
+
+    n_obs_steps = int(policy.get("n_obs_steps", 1))
+    manifest_path = Path(summary.get("manifest") or Path(index_dir) / "manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    chunk_size = int(manifest["chunk_size"])
+    shift = n_obs_steps - 1
+    eligible = sum(
+        1
+        for episode in manifest["episodes"]
+        if episode.get("split", "train") == "train"
+        and any(
+            min(int(hi), int(episode["n_frames"])) - chunk_size > max(int(lo) + shift, 0)
+            for lo, hi in episode["valid_ranges"]
+            if int(lo) + shift < int(hi)
+        )
+    )
+    if eligible == 0:
+        msg = (
+            f"No training episodes are long enough for history training "
+            f"({n_obs_steps} observed steps plus {chunk_size} action steps; "
+            f"{train_episodes} indexed training episode(s) excluded)."
+        )
+        raise ValueError(msg)
+    return eligible
 
 
 def _command(request: dict[str, Any], world: int) -> tuple[Any, list[str]]:
@@ -44,8 +91,12 @@ def _command(request: dict[str, Any], world: int) -> tuple[Any, list[str]]:
     # Studio-owned paths go last so they win over the config and user overrides; JSON keeps them strings.
     paths = [f"{key}={json.dumps(request[key])}" for key in ("source_root", "index_dir", "output_dir")]
     config = TrainConfig.from_file(request["config"], [*request["overrides"], *paths])
-    # The index must cut windows as long as the policy's action chunk.
-    index = {"chunk_size": config.policy["chunk_size"]} if "chunk_size" in config.policy else {}
+    # Keep index windows and normalization statistics aligned with the policy config.
+    index = {
+        index_key: config.policy[policy_key]
+        for policy_key, index_key in _POLICY_INDEX_KEYS
+        if config.policy.get(policy_key) is not None
+    }
     index.update(request["index"])
     summary = index_dataset(request["source_root"], request["index_dir"], request["cameras"], **index)
 
@@ -58,11 +109,11 @@ def _command(request: dict[str, Any], world: int) -> tuple[Any, list[str]]:
         cap = min(config.windows_per_rank, per_gpu)
         config.windows_per_rank = max(n for n in range(1, cap + 1) if per_gpu % n == 0)
         config.grad_accumulation = per_gpu // config.windows_per_rank
+    episodes = _eligible_train_episodes(summary, request["index_dir"], config.policy)
     if not any(item.startswith("visits_per_epoch=") for item in request["overrides"]):
         # shortcut: visits just enough for one epoch to fill an update, so a tiny dataset rebuilds its loader
         # every few updates; set visits_per_epoch explicitly when that overhead shows in data_wait.
         needed = world * config.num_workers * config.windows_per_rank * config.grad_accumulation
-        episodes = max(1, int(summary["counts"]["train_episodes"]))
         config.visits_per_epoch = max(config.visits_per_epoch, math.ceil(needed / episodes))
 
     path = Path(config.output_dir) / "flux3_train.json"

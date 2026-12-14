@@ -302,6 +302,84 @@ def test_worker_rejects_an_uneven_global_batch(monkeypatch: pytest.MonkeyPatch, 
         worker._command({**worker.request, "global_batch_size": 30}, 4)
 
 
+def test_worker_forwards_policy_index_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    worker = _load_worker(monkeypatch, tmp_path)
+    trainer_mod = sys.modules["flux_action.training.trainer"]
+    orig_from_file = trainer_mod.TrainConfig.from_file
+
+    def from_file_with_policy(path: str, overrides: list[str]) -> object:
+        cfg = orig_from_file(path, overrides)
+        cfg.policy = {
+            "chunk_size": 42,
+            "action_parameterization": "joint_relative",
+            "absolute_action_dims": [],
+            "normalization_clip": 4.5,
+        }
+        return cfg
+
+    monkeypatch.setattr(trainer_mod.TrainConfig, "from_file", staticmethod(from_file_with_policy))
+    worker._command(worker.request, 1)
+    assert worker.index_calls[-1] == {
+        "chunk_size": 42,
+        "action_parameterization": "joint_relative",
+        "absolute_action_dims": [],
+        "clip": 4.5,
+    }
+
+    worker._command({**worker.request, "index": {"clip": 3.0, "val_episodes": 2}}, 1)
+    assert worker.index_calls[-1] == {
+        "chunk_size": 42,
+        "action_parameterization": "joint_relative",
+        "absolute_action_dims": [],
+        "clip": 3.0,
+        "val_episodes": 2,
+    }
+
+
+def test_worker_counts_history_eligible_episodes_for_visits(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    worker = _load_worker(monkeypatch, tmp_path)
+    trainer_mod = sys.modules["flux_action.training.trainer"]
+    orig_from_file = trainer_mod.TrainConfig.from_file
+
+    def from_file_history(path: str, overrides: list[str]) -> object:
+        cfg = orig_from_file(path, overrides)
+        cfg.policy = {"chunk_size": 42, "inference_profile": "history", "n_obs_steps": 8}
+        return cfg
+
+    monkeypatch.setattr(trainer_mod.TrainConfig, "from_file", staticmethod(from_file_history))
+
+    index_dir = tmp_path / "index"
+    index_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = index_dir / "manifest.json"
+    # 9 short train episodes (48 frames: valid for chunk_size=42, too short for n_obs_steps=8),
+    # 1 eligible train episode (60 frames), plus 1 eligible val episode that must not be counted.
+    episodes = [
+        {"episode_index": i, "split": "train", "n_frames": 48, "valid_ranges": [[1, 48]]} for i in range(9)
+    ] + [
+        {"episode_index": 9, "split": "train", "n_frames": 60, "valid_ranges": [[1, 60]]},
+        {"episode_index": 10, "split": "val", "n_frames": 80, "valid_ranges": [[1, 80]]},
+    ]
+    manifest_path.write_text(json.dumps({"chunk_size": 42, "episodes": episodes}), encoding="utf-8")
+    monkeypatch.setattr(
+        sys.modules["flux_action.data.lerobot.index"],
+        "index_dataset",
+        lambda *args, **kwargs: {"manifest": str(manifest_path), "counts": {"train_episodes": 10}},
+    )
+
+    # Default single-GPU settings: 1 * 8 * 16 * 2 = 256 windows needed -> 256 visits for 1 eligible episode.
+    config, _ = worker._command(worker.request, 1)
+    assert config.visits_per_epoch == 256
+
+    # When no training episodes are long enough for history, fail with a clear error.
+    short_only = [{"episode_index": i, "split": "train", "n_frames": 48, "valid_ranges": [[1, 48]]} for i in range(3)]
+    manifest_path.write_text(json.dumps({"chunk_size": 42, "episodes": short_only}), encoding="utf-8")
+    with pytest.raises(ValueError, match="history"):
+        worker._command(worker.request, 1)
+
+
 def test_worker_streams_pai1_progress_in_real_subprocess(tmp_path: Path) -> None:
     stubs = tmp_path / "stubs"
     for package in ("flux_action", "flux_action/data", "flux_action/data/lerobot", "flux_action/training"):

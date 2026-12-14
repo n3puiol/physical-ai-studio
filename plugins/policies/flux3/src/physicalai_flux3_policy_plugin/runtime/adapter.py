@@ -9,7 +9,7 @@ import json
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Self
+from typing import TYPE_CHECKING, Any, NamedTuple, Self, override
 
 import numpy as np
 from physicalai.inference.adapters.base import RuntimeAdapter
@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from physicalai.isolate import Environment, Worker
 
 _BATCHED_STATE_NDIM = 2
+_GRAY_CAMERA = "gray"
+_GRAY_LEVEL = 128
 
 
 class _PackageConfig(NamedTuple):
@@ -83,15 +85,7 @@ class Flux3RuntimeAdapter(RuntimeAdapter):
             video_vae_id: Optional override for the frozen video VAE weight reference.
             text_encoder_id: Optional override for the frozen text encoder weight reference.
             env_override: Optional :class:`~physicalai.isolate.Environment` override for tests.
-
-        Raises:
-            ValueError: If *device* is not a CUDA device or sampler / component IDs are invalid.
         """
-        normalized_device = device.strip().lower()
-        if normalized_device != "cuda" and not normalized_device.startswith("cuda:"):
-            msg = f"FLUX 3 inference requires a CUDA device ('cuda' or 'cuda:N'), got {device!r}."
-            raise ValueError(msg)
-
         super().__init__(device=device)
         self._seed = seed
         self._interpreter = interpreter
@@ -105,6 +99,15 @@ class Flux3RuntimeAdapter(RuntimeAdapter):
         self._worker: Worker | None = None
         self._cameras: dict[str, str] = {}
 
+    @override
+    def default_device(self) -> str:
+        """Return the default CUDA device for Runtime auto-detection.
+
+        Returns:
+            ``"cuda"``.
+        """
+        return "cuda"
+
     def load(self, model_path: Path | str) -> None:
         """Validate a ``.flux3`` artifact, spawn its worker, and load the policy atomically.
 
@@ -114,6 +117,7 @@ class Flux3RuntimeAdapter(RuntimeAdapter):
         Raises:
             FileNotFoundError: If *model_path* does not exist as a directory.
         """
+        _validate_cuda_device(self.device)
         artifact = Path(model_path).expanduser()
         if not artifact.is_dir():
             msg = f"FLUX 3 artifact directory not found: {artifact}"
@@ -231,6 +235,18 @@ class Flux3RuntimeAdapter(RuntimeAdapter):
         return ["action"]
 
 
+def _validate_cuda_device(device: str) -> None:
+    """Validate that *device* targets CUDA before spawning the inference worker.
+
+    Raises:
+        ValueError: If *device* is not ``"cuda"`` or ``"cuda:N"``.
+    """
+    normalized_device = device.strip().lower()
+    if normalized_device != "cuda" and not normalized_device.startswith("cuda:"):
+        msg = f"FLUX 3 inference requires a CUDA device ('cuda' or 'cuda:N'), got {device!r}."
+        raise ValueError(msg)
+
+
 def _cuda_visible_devices(device: str) -> dict[str, str]:
     """Return a ``CUDA_VISIBLE_DEVICES`` override for indexed ``cuda:N`` devices.
 
@@ -319,16 +335,20 @@ def _validate_camera_order(load_info: object, cameras: Mapping[str, str]) -> Non
 
 
 def _prepare_images(inputs: Mapping[str, Any], cameras: Mapping[str, str]) -> dict[str, np.ndarray]:
-    only_camera = next(iter(cameras.values())) if len(cameras) == 1 else None
+    real_cameras = [name for name in cameras.values() if name != _GRAY_CAMERA]
+    only_camera = real_cameras[0] if len(real_cameras) == 1 else None
     raw_images = extract_images(inputs, default_camera=only_camera)
     if not raw_images and only_camera is not None and inputs.get("image") is not None:
         raw_images[only_camera] = inputs["image"]
 
     mapped: dict[str, np.ndarray] = {}
     for stream_key, obs_cam_name in cameras.items():
+        if obs_cam_name == _GRAY_CAMERA:
+            mapped[stream_key] = np.full((1, 1, 3), _GRAY_LEVEL, dtype=np.uint8)
+            continue
         if obs_cam_name in raw_images:
             frame = raw_images[obs_cam_name]
-        elif len(cameras) == 1 and len(raw_images) == 1:
+        elif len(real_cameras) == 1 and len(raw_images) == 1:
             frame = next(iter(raw_images.values()))
         else:
             msg = (

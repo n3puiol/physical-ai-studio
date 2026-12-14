@@ -108,7 +108,11 @@ def export_flux3_package(
                 interpreter=interpreter,
             )
 
-        model_config = _read_json_if_present(model_dir / "config.json")
+        model_config = _read_json_if_present(
+            model_dir / "config.native.json"
+            if (model_dir / "config.native.json").is_file()
+            else model_dir / "config.json",
+        )
         descriptor: dict[str, Any] = {
             "format_version": PACKAGE_FORMAT_VERSION,
             "policy": POLICY_NAME,
