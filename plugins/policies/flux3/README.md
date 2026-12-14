@@ -99,18 +99,57 @@ formats, token shapes and the export's OpenVINO-vs-PyTorch float32 check (per gr
 chunk). Upstream `FluxActionPolicy` still runs everything around the networks in the worker: observation
 history, canvas composition, the Qwen3-VL text encoder (PyTorch on the CPU, cached per caption), seeded CPU
 noise, the Euler/UniPC solver with two-pass CFG, and the action queue. Graphs compile with float16 on GPUs and
-float32 on CPUs (`inference_precision=` overrides; `activations_scale_factor=` sets OpenVINO's float16
-overflow guard), with a compiled-model cache outside the package (`cache_dir=`, `$PHYSICALAI_FLUX3_CACHE`).
-Native packages keep the CUDA-only rule; the adapter's `auto` device now resolves per package format.
+float32 on CPUs (`inference_precision=` overrides), with a compiled-model cache outside the package
+(`cache_dir=`, `$PHYSICALAI_FLUX3_CACHE`). Native packages keep the CUDA-only rule; the adapter's `auto` device
+now resolves per package format.
 
-Known gaps: only random-weight checkpoints have been run (tiny end to end; real widths with 1 early and 2 or 6
-joint blocks through the export and on the GPU). The export builds the DiT in float32 on the CPU: 17.5 GB peak
-RSS for 1 + 2 blocks, about 4 bytes more per parameter, so the 6.9B DiT needs a bfloat16 or per-graph export
-before it fits a 31 GB host. One text length per package (history-profile checkpoints always
-use their fixed length; default-profile captions must stay within the exported 80-token bucket); `int4_sym` and
-`int8_asym` accuracy on real weights is unmeasured; the text encoder runs in PyTorch on the CPU. To run the
-opt-in end-to-end smoke test (tiny random checkpoint, export, Runtime on each device, parity with native
-PyTorch float32):
+**Export memory.** The export never builds the DiT in float32 or in full (`ov_worker/flux3_ov_weights.py`):
+upstream's prepared DiT is built on the meta device, each graph loads only its own weights from
+`model.safetensors` at the checkpoint's precision and upcasts them inside the graph, and it is converted,
+compressed, saved and freed before the next stage; the self-check compiles each saved IR only after its
+PyTorch weights are freed, and the reference prediction and whole-chunk check run in two passes (text and
+observation graphs, then the step graph with their outputs replayed). `openvino.json` records peak RSS per
+stage. Full-size export (6.9B DiT, 649M-parameter VAE encoder), `int8_asym`: 28.2 GB peak RSS (was 46.4 GB
+plus swap), 7-9 minutes on 16 cores; `fp16` DiT: 42.6 GB, because its self-check compiles the float16 step
+graph for float32 on the CPU (4 bytes per weight).
+
+**Float16 overflow guard.** With the released weights the residual stream carries a few massive activations:
+the text tokens leave `dit_text` above 4e5, past float16's 65504. On the GPU they overflowed to inf and the
+SO-101 actions drifted by up to 16 degrees per chunk. The export therefore marks the residual-stream ops of the
+three DiT graphs to stay float32 under a float16 precision (`ov_worker/flux3_ov_precision.py`; 53 ops of the
+step graph, 40 of them LayerNorms); matmuls, attention and the MLP stay float16. `activations_scale_factor=` is
+still passed through, but OpenVINO 2026.5's GPU plugin fails to compile these graphs with it, and a float32 GPU
+precision runs out of device memory.
+
+**Real-weight results** (`black-forest-labs/flux-3-action-base` trunk, which has no SO-101 heads: built with
+`tests/openvino_smoke/make_trunk_policy.py` as fine-tuning starts, with a seeded random action output
+projection so actions depend on the trunk; SO-101 history profile, synthetic two-camera observations, seed 7,
+Euler 4 steps with CFG 3; Intel iGPU 0xb086 under WSL2, 16-core CPU). Actions are absolute joint targets in
+degrees (up to 105); the reference is upstream PyTorch float32 on the CPU with real NATTEN.
+
+| `int8_asym` DiT, fp16 VAE | first chunk max / mean abs diff | 3 chunks max / mean | step graph | steady chunk |
+| --- | --- | --- | --- | --- |
+| CPU (float32) | 0.81 / 0.25 | 1.70 / 0.58 | 9.8 s | 80 s |
+| GPU (float16 + guard) | 1.50 / 0.32 | 2.64 / 0.84 | 0.63 s | 4.8-5.6 s |
+| GPU (float16, no guard) | 15.73 / 4.24 | 26.30 / 9.38 | 0.50 s | 4.3 s |
+| PyTorch float32 CPU (reference) | - | - | - | 200 s |
+
+Per GPU chunk: 8 step calls (4 steps, two-pass CFG), 2 VAE frames (~120 ms each), `dit_observation` ~27 ms;
+`dit_text` (~34 ms) and the Qwen3-VL text encoder (PyTorch bfloat16 on the CPU, 3-8 s per caption, two
+captions with CFG) run once per instruction, so the first chunk takes 15-20 s. Package load 15-55 s. The worker
+holds ~8 GB resident on the host (mostly Qwen3-VL); with WSL2 the GPU's allocations are not visible there.
+Later chunks differ more than the first because the history and `joint_delta` integration feed each chunk's
+actions back. The export's own float32 check of one chunk (model units) gives action cosine 0.99988 for
+`int8_asym` and max abs diff 9e-4 for `fp16`.
+
+Known gaps: the `fp16` DiT package (14 GB) does not fit this iGPU (OpenCL USM allocation fails at compile);
+`int4_sym` is unmeasured on real weights; no SO-101 fine-tuned checkpoint or real frames were available, so
+the actions above come from an untrained head on the real trunk. One text length per package (history-profile
+checkpoints always use their fixed length; default-profile captions must stay within the exported 80-token
+bucket); the text encoder runs in PyTorch on the CPU. Real-weight steps, one process each:
+`make_trunk_policy.py`, then `real_weights.py observations|export|runtime|compare` and `reference.py
+--dit-float32` (`graph_stats.py` compares per-graph outputs across devices). To run the opt-in end-to-end smoke
+test (tiny random checkpoint, export, Runtime on each device, parity with native PyTorch float32):
 
 ```bash
 FLUX3_OPENVINO_SMOKE=1 FLUX3_OPENVINO_SMOKE_DEVICES=GPU,CPU \
