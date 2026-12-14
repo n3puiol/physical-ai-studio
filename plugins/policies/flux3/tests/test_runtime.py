@@ -450,18 +450,22 @@ def test_sampler_allowlist_rejected_in_export_and_adapter(
 
 def test_adapter_device_validation_and_offline_defaults(tmp_path: Path) -> None:
     adapter = Flux3RuntimeAdapter()
-    assert adapter.device == "cuda"
-    assert adapter.default_device() == "cuda"
+    assert adapter.device == "auto"
+    # The device follows the package format, which only load() knows: Runtime's probe gets "auto".
+    assert adapter.default_device() == "auto"
     assert adapter._offline is False
     assert adapter._hub_offline is True
 
     # Runtime's _detect_device() probes adapters with device="cpu" before calling default_device().
     probe = Flux3RuntimeAdapter(device="cpu")
-    assert probe.default_device() == "cuda"
+    assert probe.default_device() == "auto"
 
-    for bad_device in ("cpu", "xpu", "mps", "cuda_fake"):
+    standalone = _make_standalone(tmp_path / "standalone", camera_keys=["images.wrist"])
+    artifact = engine.Flux3Engine.export(standalone, tmp_path / "pkg", frame_hw=(32, 32)) / "flux3_action.flux3"
+    # Native packages keep the CUDA-only rule.
+    for bad_device in ("cpu", "xpu", "mps", "cuda_fake", "GPU"):
         with pytest.raises(ValueError, match="CUDA"):
-            Flux3RuntimeAdapter(device=bad_device).load(tmp_path)
+            Flux3RuntimeAdapter(device=bad_device).load(artifact)
 
 
 def test_inference_model_auto_device_resolves_to_cuda_and_rejects_explicit_cpu(
@@ -475,7 +479,7 @@ def test_inference_model_auto_device_resolves_to_cuda_and_rejects_explicit_cpu(
     pkg = engine.Flux3Engine.export(standalone, tmp_path / "pkg", frame_hw=(32, 32))
 
     with InferenceModel(pkg, interpreter=sys.executable, env_override=_test_env()) as model:
-        assert model.device == "cuda"
+        assert model.device == "auto"  # resolved to CUDA for this native package
         action = model.select_action({
             "images": {"wrist": np.zeros((16, 16, 3), dtype=np.uint8)},
             "state": np.zeros(6, dtype=np.float32),
@@ -779,14 +783,17 @@ def test_ast_enforces_worker_and_runtime_import_boundaries() -> None:
                 imports.update(alias.name for alias in node.names)
 
         rel = path.relative_to(_SRC_ROOT).as_posix()
-        if rel == "worker.py":
+        if rel == "worker.py" or rel.startswith("ov_worker/"):
             assert not any(name == "physicalai" or name.startswith("physicalai.") for name in imports), (
-                f"worker.py must never import physicalai: {sorted(imports)}"
+                f"Worker module {rel} must never import physicalai: {sorted(imports)}"
             )
         else:
             assert not any(
                 name == "worker" or name.endswith(".worker") or ".worker." in name for name in imports
             ), f"Host module {rel} must never import worker.py: {sorted(imports)}"
+            assert not any(name.startswith("flux3_ov_") or "ov_worker" in name for name in imports), (
+                f"Host module {rel} must never import the OpenVINO worker modules: {sorted(imports)}"
+            )
 
         if rel.startswith("runtime/"):
             assert not any(

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Mapping
@@ -17,14 +18,19 @@ from physicalai.inference.adapters.registry import adapter_registry
 from physicalai.inference.utils import contained_path, extract_images, extract_task, to_hwc_uint8
 from physicalai.isolate import require_environment
 
-from physicalai_flux3_policy_plugin.envs import ENV, WORKER_FILE
+from physicalai_flux3_policy_plugin.envs import ENV, OPENVINO_ENV, OPENVINO_WORKER_DIR, WORKER_FILE
 
 from .descriptor import (
     BACKEND,
     DEFAULT_SAMPLER,
+    FORMAT_NATIVE,
+    FORMAT_OPENVINO,
+    FORMATS,
+    OPENVINO_PRECISIONS,
     PACKAGE_FORMAT_VERSION,
     POLICY_NAME,
     normalize_cameras,
+    normalize_openvino_device,
     validate_frame_hw,
     validate_optional_str,
     validate_sampler,
@@ -36,9 +42,13 @@ if TYPE_CHECKING:
 _BATCHED_STATE_NDIM = 2
 _GRAY_CAMERA = "gray"
 _GRAY_LEVEL = 128
+_AUTO = "auto"
+_CACHE_ENV = "PHYSICALAI_FLUX3_CACHE"
+_ENVIRONMENTS = {FORMAT_NATIVE: ENV, FORMAT_OPENVINO: OPENVINO_ENV}
 
 
 class _PackageConfig(NamedTuple):
+    format: str
     model_dir: Path
     cameras: dict[str, str]
     frame_hw: tuple[int, int]
@@ -52,6 +62,9 @@ class _PackageConfig(NamedTuple):
 class Flux3RuntimeAdapter(RuntimeAdapter):
     """Run packaged FLUX 3 Action models inside a persistent isolated worker process.
 
+    Native packages run with PyTorch on CUDA; OpenVINO packages (prototype) run their graphs on an
+    OpenVINO device (``GPU``, ``GPU.N``, ``CPU``) in the plugin's OpenVINO worker environment.
+
     Treat ``.flux3`` packages and component path overrides (``video_vae_id`` /
     ``text_encoder_id``) as trusted artifacts (like executable code): upstream
     ``flux_action.models.video_vae.load_video_vae`` may read PyTorch distributed
@@ -60,7 +73,7 @@ class Flux3RuntimeAdapter(RuntimeAdapter):
 
     def __init__(
         self,
-        device: str = "cuda",
+        device: str = _AUTO,
         *,
         seed: int | None = None,
         interpreter: str | Path | None = None,
@@ -71,11 +84,16 @@ class Flux3RuntimeAdapter(RuntimeAdapter):
         video_vae_id: str | None = None,
         text_encoder_id: str | None = None,
         env_override: Environment | None = None,
+        cache_dir: str | Path | None = None,
+        inference_precision: str | None = None,
+        activations_scale_factor: float | None = None,
     ) -> None:
         """Initialize the FLUX 3 Runtime adapter.
 
         Args:
-            device: Target CUDA device string (``"cuda"`` or ``"cuda:N"``).
+            device: ``"auto"`` (CUDA for native packages; GPU when available, else CPU, for OpenVINO
+                packages), a CUDA device (``"cuda"``/``"cuda:N"``) for native packages, or an OpenVINO
+                device (``"GPU"``, ``"GPU.N"``, ``"CPU"``, ``"xpu"``, ``"xpu:N"``) for OpenVINO packages.
             seed: Optional deterministic sampling seed forwarded to the worker.
             interpreter: Optional Python interpreter path bypassing ``uv`` provisioning.
             offline: Forward ``offline=True`` to ``uv`` environment provisioning.
@@ -85,8 +103,27 @@ class Flux3RuntimeAdapter(RuntimeAdapter):
             video_vae_id: Optional override for the frozen video VAE weight reference.
             text_encoder_id: Optional override for the frozen text encoder weight reference.
             env_override: Optional :class:`~physicalai.isolate.Environment` override for tests.
+            cache_dir: OpenVINO compiled-model cache directory (OpenVINO packages). Defaults to a
+                per-package directory under ``$PHYSICALAI_FLUX3_CACHE`` or the user cache; the package
+                itself is never written.
+            inference_precision: OpenVINO ``INFERENCE_PRECISION_HINT`` (``f16`` default on GPU, ``f32`` on CPU).
+            activations_scale_factor: OpenVINO GPU ``ACTIVATIONS_SCALE_FACTOR`` against float16 overflow.
+
+        Raises:
+            ValueError: If *inference_precision* or *activations_scale_factor* is invalid.
         """
         super().__init__(device=device)
+        if inference_precision is not None and inference_precision not in OPENVINO_PRECISIONS:
+            msg = f"inference_precision must be one of {sorted(OPENVINO_PRECISIONS)}, got {inference_precision!r}."
+            raise ValueError(msg)
+        if activations_scale_factor is not None and (
+            isinstance(activations_scale_factor, bool) or not float(activations_scale_factor) > 0
+        ):
+            msg = f"activations_scale_factor must be a positive number, got {activations_scale_factor!r}."
+            raise ValueError(msg)
+        self._cache_dir = cache_dir
+        self._inference_precision = inference_precision
+        self._activations_scale_factor = activations_scale_factor
         self._seed = seed
         self._interpreter = interpreter
         self._offline = offline
@@ -101,12 +138,15 @@ class Flux3RuntimeAdapter(RuntimeAdapter):
 
     @override
     def default_device(self) -> str:
-        """Return the default CUDA device for Runtime auto-detection.
+        """Return ``"auto"``: the device follows the package format, known only at :meth:`load`.
+
+        Runtime probes this before loading. Native packages resolve ``auto`` to CUDA; OpenVINO packages
+        to ``GPU`` when OpenVINO sees one, else ``CPU`` (decided in the worker).
 
         Returns:
-            ``"cuda"``.
+            ``"auto"``.
         """
-        return "cuda"
+        return _AUTO
 
     def load(self, model_path: Path | str) -> None:
         """Validate a ``.flux3`` artifact, spawn its worker, and load the policy atomically.
@@ -117,18 +157,39 @@ class Flux3RuntimeAdapter(RuntimeAdapter):
         Raises:
             FileNotFoundError: If *model_path* does not exist as a directory.
         """
-        _validate_cuda_device(self.device)
         artifact = Path(model_path).expanduser()
         if not artifact.is_dir():
             msg = f"FLUX 3 artifact directory not found: {artifact}"
             raise FileNotFoundError(msg)
 
         pkg = _read_package_descriptor(artifact, sampler_override=self._sampler)
-        target_env = (
-            self._env_override if self._env_override is not None else require_environment(pkg.environment, (ENV,))
-        )
+        if pkg.format == FORMAT_OPENVINO:
+            worker, load_info = self._start_openvino(artifact, pkg)
+        else:
+            worker, load_info = self._start_native(pkg)
+        try:
+            _validate_camera_order(load_info, pkg.cameras)
+        except Exception:
+            worker.close()
+            raise
 
-        extra_env = _cuda_visible_devices(self.device)
+        previous = self._worker
+        self._worker = worker
+        self._cameras = pkg.cameras
+        self.model = load_info
+        if previous is not None:
+            previous.close()
+
+    def _target_env(self, pkg: _PackageConfig) -> Environment:
+        if self._env_override is not None:
+            return self._env_override
+        return require_environment(pkg.environment, (_ENVIRONMENTS[pkg.format],))
+
+    def _start_native(self, pkg: _PackageConfig) -> tuple[Worker, Any]:
+        device = "cuda" if self.device.strip().lower() == _AUTO else self.device
+        _validate_cuda_device(device)
+        target_env = self._target_env(pkg)
+        extra_env = _cuda_visible_devices(device)
         worker = target_env.worker(
             WORKER_FILE,
             handler="InferenceServer",
@@ -152,16 +213,58 @@ class Flux3RuntimeAdapter(RuntimeAdapter):
                 video_vae_id=self._video_vae_id if self._video_vae_id is not None else pkg.video_vae_id,
                 text_encoder_id=self._text_encoder_id if self._text_encoder_id is not None else pkg.text_encoder_id,
             )
-            _validate_camera_order(load_info, pkg.cameras)
         except Exception:
             worker.close()
             raise
+        return worker, load_info
 
-        previous = self._worker
-        self._worker = worker
-        self._cameras = pkg.cameras
-        if previous is not None:
-            previous.close()
+    def _start_openvino(self, artifact: Path, pkg: _PackageConfig) -> tuple[Worker, Any]:
+        device = normalize_openvino_device(self.device)
+        if self._video_vae_id is not None:
+            msg = "video_vae_id cannot be overridden for an OpenVINO package: the VAE encoder is part of its graphs."
+            raise ValueError(msg)
+        if self._compile:
+            msg = "compile=True applies to native packages only; OpenVINO packages are compiled by OpenVINO."
+            raise ValueError(msg)
+        target_env = self._target_env(pkg)
+        worker = target_env.worker(
+            OPENVINO_WORKER_DIR,
+            handler="flux3_ov_infer:InferenceServer",
+            accelerator="cpu",
+            interpreter=self._interpreter,
+            offline=self._offline,
+            capture_stderr=True,
+            log_label="flux3 openvino inference",
+        )
+        try:
+            load_info = worker.call(
+                "load",
+                model_dir=str(pkg.model_dir),
+                device=device,
+                sampler=pkg.sampler,
+                frame_hw=list(pkg.frame_hw),
+                seed=self._seed,
+                offline=self._hub_offline,
+                text_encoder_id=self._text_encoder_id if self._text_encoder_id is not None else pkg.text_encoder_id,
+                cache_dir=str(self._openvino_cache(artifact)),
+                inference_precision=self._inference_precision,
+                activations_scale_factor=(
+                    None if self._activations_scale_factor is None else float(self._activations_scale_factor)
+                ),
+            )
+        except Exception:
+            worker.close()
+            raise
+        return worker, load_info
+
+    def _openvino_cache(self, artifact: Path) -> Path:
+        if self._cache_dir is not None:
+            return Path(self._cache_dir).expanduser().resolve()
+        key = hashlib.sha256(str(artifact.resolve()).encode("utf-8")).hexdigest()[:16]
+        configured = os.environ.get(_CACHE_ENV)
+        cache_home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")).expanduser()
+        root = Path(configured).expanduser() if configured else cache_home / "physicalai" / "flux3"
+        return root / "openvino-cache" / key
 
     def predict(self, inputs: dict[str, Any]) -> dict[str, np.ndarray]:
         """Run one FLUX 3 inference step through the persistent worker.
@@ -195,6 +298,7 @@ class Flux3RuntimeAdapter(RuntimeAdapter):
         worker = self._worker
         self._worker = None
         self._cameras = {}
+        self.model = None
         if worker is not None:
             worker.close()
 
@@ -243,7 +347,10 @@ def _validate_cuda_device(device: str) -> None:
     """
     normalized_device = device.strip().lower()
     if normalized_device != "cuda" and not normalized_device.startswith("cuda:"):
-        msg = f"FLUX 3 inference requires a CUDA device ('cuda' or 'cuda:N'), got {device!r}."
+        msg = (
+            f"Native FLUX 3 packages require a CUDA device ('cuda' or 'cuda:N'), got {device!r}; "
+            "export with backend='openvino' to run on Intel GPUs or CPUs."
+        )
         raise ValueError(msg)
 
 
@@ -295,6 +402,10 @@ def _read_package_descriptor(
         policy = desc.get("policy")
         msg = f"Unsupported FLUX 3 package policy {policy!r}; expected {POLICY_NAME!r}."
         raise ValueError(msg)
+    package_format = desc.get("format", FORMAT_NATIVE)
+    if package_format not in FORMATS:
+        msg = f"Unsupported FLUX 3 package format {package_format!r}; expected one of {sorted(FORMATS)}."
+        raise ValueError(msg)
 
     model_dir = contained_path(artifact, desc.get("model_dir", ""), kind="dir")
     cameras = normalize_cameras(desc.get("cameras"))
@@ -309,6 +420,7 @@ def _read_package_descriptor(
     if sampler_override is not None:
         merged.update(sampler_override)
     return _PackageConfig(
+        format=package_format,
         model_dir=model_dir,
         cameras=cameras,
         frame_hw=frame_hw,

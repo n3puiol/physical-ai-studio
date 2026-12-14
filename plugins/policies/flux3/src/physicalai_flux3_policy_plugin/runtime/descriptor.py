@@ -12,6 +12,14 @@ POLICY_NAME = "flux3_action"
 BACKEND = "flux3"
 ARTIFACT_DIR = f"{POLICY_NAME}.{BACKEND}"
 PACKAGE_FORMAT_VERSION = 1
+# ``package.json`` "format": the native flux-action checkpoint (``model/``, CUDA) or the OpenVINO graphs
+# (``openvino/``, OpenVINO devices). Packages without the field are native.
+FORMAT_NATIVE = "native"
+FORMAT_OPENVINO = "openvino"
+FORMATS: frozenset[str] = frozenset({FORMAT_NATIVE, FORMAT_OPENVINO})
+OPENVINO_WEIGHT_FORMATS: tuple[str, ...] = ("int8_asym", "int4_sym", "fp16", "fp32")
+OPENVINO_VAE_WEIGHT_FORMATS: tuple[str, ...] = ("fp16", "int8_asym", "fp32")
+OPENVINO_PRECISIONS: frozenset[str] = frozenset({"f16", "f32", "bf16"})
 
 DEFAULT_SAMPLER: dict[str, str | int | float] = {
     "sampler": "euler",
@@ -143,6 +151,39 @@ def validate_frame_hw(raw: object) -> tuple[int, int]:
     return (int(raw[0]), int(raw[1]))
 
 
+def normalize_openvino_device(device: str) -> str:
+    """Normalize a Runtime device string for an OpenVINO package.
+
+    ``auto`` lets the worker pick ``GPU`` when OpenVINO sees one, else ``CPU``. ``cpu``, ``gpu``, ``gpu.N``
+    (any case) and ``xpu`` / ``xpu:N`` (PyTorch's name for Intel GPUs) are accepted.
+
+    Args:
+        device: Requested device.
+
+    Returns:
+        ``"auto"``, ``"CPU"``, ``"GPU"`` or ``"GPU.N"``.
+
+    Raises:
+        ValueError: If *device* is not an OpenVINO CPU/GPU device.
+    """
+    value = device.strip()
+    lowered = value.lower()
+    if lowered == "auto":
+        return "auto"
+    if lowered.startswith("xpu"):
+        index = lowered.removeprefix("xpu").removeprefix(":")
+        value = "GPU" if not index else f"GPU.{index}"
+    upper = value.upper()
+    base, separator, index = upper.partition(".")
+    if base in {"CPU", "GPU"} and (not separator or (base == "GPU" and index.isdigit())):
+        return upper
+    msg = (
+        f"FLUX 3 OpenVINO packages run on OpenVINO devices ('auto', 'CPU', 'GPU', 'GPU.N', 'xpu', 'xpu:N'), "
+        f"got {device!r}."
+    )
+    raise ValueError(msg)
+
+
 def validate_optional_str(value: object, *, label: str) -> str | None:
     """Validate an optional non-empty string field.
 
@@ -168,10 +209,17 @@ __all__ = [
     "ARTIFACT_DIR",
     "BACKEND",
     "DEFAULT_SAMPLER",
+    "FORMATS",
+    "FORMAT_NATIVE",
+    "FORMAT_OPENVINO",
+    "OPENVINO_PRECISIONS",
+    "OPENVINO_VAE_WEIGHT_FORMATS",
+    "OPENVINO_WEIGHT_FORMATS",
     "PACKAGE_FORMAT_VERSION",
     "POLICY_NAME",
     "SAMPLER_KEYS",
     "normalize_cameras",
+    "normalize_openvino_device",
     "validate_frame_hw",
     "validate_optional_str",
     "validate_sampler",

@@ -16,11 +16,15 @@ from physicalai.engine import Run, copy_files, run_job, staged_package
 from physicalai.inference.manifest import Manifest, MetadataSpec, ModelSpec, PolicySource, PolicySpec
 from physicalai.isolate import environment_record
 
-from physicalai_flux3_policy_plugin.envs import ENV, WORKER_FILE
+from physicalai_flux3_policy_plugin.envs import ENV, OPENVINO_ENV, OPENVINO_WORKER_DIR, WORKER_FILE
 from physicalai_flux3_policy_plugin.runtime.descriptor import (
     ARTIFACT_DIR,
     BACKEND,
     DEFAULT_SAMPLER,
+    FORMAT_NATIVE,
+    FORMAT_OPENVINO,
+    OPENVINO_VAE_WEIGHT_FORMATS,
+    OPENVINO_WEIGHT_FORMATS,
     PACKAGE_FORMAT_VERSION,
     POLICY_NAME,
     SAMPLER_KEYS,
@@ -39,6 +43,8 @@ _STANDALONE_PATTERNS = (
     "policy_*processor*",
 )
 _STEP_DIR = re.compile(r"step-(\d+)")
+_OPENVINO_DIR = "openvino"
+_OPENVINO_OPTIONS = frozenset({"weights", "vae_weights", "verify", "verify_device"})
 
 
 def export_flux3_package(
@@ -62,6 +68,11 @@ def export_flux3_package(
     directory (with a ``COMPLETE`` marker), or an already-exported standalone
     directory (``model.safetensors``, ``config.json``, and ``manifest.json``).
 
+    ``backend="openvino"`` (prototype) converts the policy to OpenVINO graphs in the plugin's OpenVINO
+    worker environment instead of copying the checkpoint; options: ``weights`` (DiT: ``int8_asym``
+    default, ``int4_sym``, ``fp16``, ``fp32``), ``vae_weights`` (``fp16`` default, ``int8_asym``,
+    ``fp32``), ``verify`` (default ``True``) and ``verify_device`` (default ``"CPU"``).
+
     Returns:
         The completed Runtime package directory, loadable with ``InferenceModel``.
 
@@ -69,8 +80,21 @@ def export_flux3_package(
         ValueError: If *backend*, *dtype*, *cameras*, *frame_hw*, *sampler*,
             component IDs, *source*, or extra options are invalid.
     """
-    if backend not in {None, "native"}:
-        msg = f"{BACKEND} exports only the native format, got {backend!r}."
+    if backend == FORMAT_OPENVINO:
+        return _export_openvino_package(
+            source,
+            output_path,
+            cameras=cameras,
+            frame_hw=frame_hw,
+            sampler=sampler,
+            dtype=dtype,
+            interpreter=interpreter,
+            video_vae_id=video_vae_id,
+            text_encoder_id=text_encoder_id,
+            **options,
+        )
+    if backend not in {None, FORMAT_NATIVE}:
+        msg = f"{BACKEND} exports the native or openvino format, got {backend!r}."
         raise ValueError(msg)
     if options:
         msg = f"{BACKEND} native export does not accept extra options: {', '.join(sorted(options))}."
@@ -138,6 +162,121 @@ def export_flux3_package(
         ).save(package_root / "manifest.json")
 
     return Path(output_path).expanduser().resolve()
+
+
+def _export_openvino_package(  # ruff: ignore[too-many-locals]
+    source: Run | str | Path,
+    output_path: str | Path,
+    *,
+    cameras: Mapping[str, str] | None,
+    frame_hw: tuple[int, int] | None,
+    sampler: Mapping[str, Any] | None,
+    dtype: str,
+    interpreter: str | Path | None,
+    video_vae_id: str | None,
+    text_encoder_id: str | None,
+    weights: str = "int8_asym",
+    vae_weights: str = "fp16",
+    verify: bool = True,
+    verify_device: str = "CPU",
+    **options: Any,  # ruff: ignore[any-type]
+) -> Path:
+    """Convert a FLUX 3 checkpoint to OpenVINO graphs and stage them as a Runtime package.
+
+    Returns:
+        The completed Runtime package directory.
+
+    Raises:
+        ValueError: If an option is unknown or invalid.
+        TypeError: If ``verify`` is not a boolean.
+    """
+    if options:
+        msg = f"{BACKEND} OpenVINO export options are {sorted(_OPENVINO_OPTIONS)}; got {', '.join(sorted(options))}."
+        raise ValueError(msg)
+    if weights not in OPENVINO_WEIGHT_FORMATS:
+        msg = f"Unsupported OpenVINO DiT weights {weights!r}; expected one of {list(OPENVINO_WEIGHT_FORMATS)}."
+        raise ValueError(msg)
+    if vae_weights not in OPENVINO_VAE_WEIGHT_FORMATS:
+        msg = f"Unsupported OpenVINO VAE weights {vae_weights!r}; expected one of {list(OPENVINO_VAE_WEIGHT_FORMATS)}."
+        raise ValueError(msg)
+    if dtype not in _VALID_EXPORT_DTYPES:
+        msg = f"Unsupported export dtype {dtype!r}; expected one of {sorted(_VALID_EXPORT_DTYPES)}."
+        raise ValueError(msg)
+    if not isinstance(verify, bool):
+        msg = f"verify must be a boolean, got {verify!r}."
+        raise TypeError(msg)
+    video_vae_id = validate_optional_str(video_vae_id, label="video_vae_id")
+    text_encoder_id = validate_optional_str(text_encoder_id, label="text_encoder_id")
+    explicit_cameras = normalize_cameras(cameras) if cameras is not None else None
+    explicit_sampler = validate_sampler(sampler) if sampler is not None else None
+
+    resolved_source, is_standalone, train_config = _resolve_export_source(source)
+    resolved_frame_hw = _resolve_frame_hw(frame_hw, train_config)
+    source_config = _read_model_config(resolved_source) if is_standalone else None
+    env_record = environment_record(OPENVINO_ENV, accelerator="cpu")
+
+    with staged_package(output_path, sources=(resolved_source,)) as package_root:
+        artifact_dir = package_root / ARTIFACT_DIR
+        ov_dir = artifact_dir / _OPENVINO_DIR
+        ov_dir.mkdir(parents=True)
+        source_kwargs = (
+            {"model_dir": str(resolved_source)}
+            if is_standalone
+            else {"checkpoint": str(resolved_source), "checkpoint_dtype": "bfloat16" if dtype == "keep" else dtype}
+        )
+        result = run_job(
+            OPENVINO_ENV,
+            OPENVINO_WORKER_DIR,
+            "export",
+            handler="flux3_ov_export",
+            kwargs={
+                **source_kwargs,
+                "output_dir": str(ov_dir),
+                "frame_hw": list(resolved_frame_hw),
+                "sampler": _resolve_sampler(explicit_sampler, source_config),
+                "video_vae_id": video_vae_id,
+                "weights": weights,
+                "vae_weights": vae_weights,
+                "verify": verify,
+                "verify_device": verify_device,
+            },
+            accelerator="cpu",
+            interpreter=interpreter,
+        )
+        model_config = _read_json_if_present(ov_dir / "config.json")
+        descriptor: dict[str, Any] = {
+            "format_version": PACKAGE_FORMAT_VERSION,
+            "policy": POLICY_NAME,
+            "format": FORMAT_OPENVINO,
+            "model_dir": _OPENVINO_DIR,
+            "environment": env_record,
+            "cameras": _resolve_cameras(explicit_cameras, train_config, model_config, resolved_source),
+            "frame_hw": [resolved_frame_hw[0], resolved_frame_hw[1]],
+            "sampler": _resolve_sampler(explicit_sampler, model_config),
+            "export": {
+                "weights": weights,
+                "vae_weights": vae_weights,
+                "video_vae_id": video_vae_id or (model_config or {}).get("video_vae_id"),
+                "shapes": result.get("shapes") if isinstance(result, Mapping) else None,
+                "verification": result.get("verification") if isinstance(result, Mapping) else None,
+                "versions": result.get("versions") if isinstance(result, Mapping) else None,
+            },
+        }
+        if text_encoder_id is not None:
+            descriptor["text_encoder_id"] = text_encoder_id
+        (artifact_dir / "package.json").write_text(json.dumps(descriptor, indent=2) + "\n", encoding="utf-8")
+        Manifest(
+            policy=PolicySpec(name=POLICY_NAME, source=PolicySource()),
+            model=ModelSpec(artifacts={BACKEND: ARTIFACT_DIR}),
+            metadata=MetadataSpec(created_by="physicalai-flux3-policy-plugin"),
+        ).save(package_root / "manifest.json")
+
+    return Path(output_path).expanduser().resolve()
+
+
+def _read_model_config(directory: Path) -> dict[str, Any] | None:
+    native = directory / "config.native.json"
+    return _read_json_if_present(native if native.is_file() else directory / "config.json")
 
 
 def _resolve_export_source(source: Run | str | Path) -> tuple[Path, bool, dict[str, Any] | None]:

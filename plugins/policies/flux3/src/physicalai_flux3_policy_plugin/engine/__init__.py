@@ -59,7 +59,7 @@ class Flux3Engine(TrainingEngine):
 
     framework: ClassVar[str] = FRAMEWORK
     env: ClassVar[Environment | None] = ENV
-    stock_export_formats: ClassVar[tuple[str, ...]] = ("native",)
+    stock_export_formats: ClassVar[tuple[str, ...]] = ("native", "openvino")
 
     @classmethod
     def cli(cls, argv: Sequence[str], *, interpreter: str | Path | None = None) -> int:
