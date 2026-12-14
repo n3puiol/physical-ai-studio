@@ -1,0 +1,24 @@
+[project]
+name = "physicalai-flux-action-openvino-worker"
+version = "0.0.0"
+requires-python = "==3.12.*"
+# Exports FLUX 3 to OpenVINO and serves it on Intel GPUs/CPUs: CPU-only Torch (export and the Qwen3-VL text
+# encoder), OpenVINO and NNCF. No NATTEN and no CUDA: the plugin's worker code replaces the video VAE's
+# neighborhood attention with a pure-PyTorch implementation.
+dependencies = [
+    "flux-action[encoders] @ git+https://github.com/black-forest-labs/flux-action@aea7863fbbbda1e282fa7bde2054e290bf09b3f8",
+    "torch==2.10.0",
+    "torchvision==0.25.0",
+    "openvino==2026.5.1",
+    "nncf==3.5.0",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+# flux-action routes torch/torchvision to its CUDA 12.8 index; override them with the CPU wheels by URL
+# (an index source cannot override a dependency's own source).
+override-dependencies = [
+    "torch @ https://download.pytorch.org/whl/cpu/torch-2.10.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl",
+    "torchvision @ https://download.pytorch.org/whl/cpu/torchvision-0.25.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl",
+]

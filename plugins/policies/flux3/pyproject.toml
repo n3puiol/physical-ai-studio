@@ -60,6 +60,9 @@ extend-exclude = ["tests"]
 "src/physicalai_flux3_policy_plugin/runtime/__init__.py" = ["non-empty-init-module"]
 # The worker imports flux_action only after the host accepts its handshake.
 "src/physicalai_flux3_policy_plugin/worker.py" = ["import-outside-top-level"]
+# OpenVINO worker folder (an isolate entrypoint, not a package): adapts untyped upstream code, including its
+# private members, and imports heavy modules only inside handlers.
+"src/physicalai_flux3_policy_plugin/ov_worker/*.py" = ["implicit-namespace-package", "import-outside-top-level", "any-type", "private-member-access"]
 
 [tool.mypy]
 python_version = "3.12"
