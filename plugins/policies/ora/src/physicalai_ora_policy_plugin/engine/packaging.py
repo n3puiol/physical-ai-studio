@@ -131,7 +131,7 @@ def write_checkpoint_package(
     decode: DecodeSettings,
     context_tokens: int,
     environment: Mapping[str, Any],
-    lockstep: bool = False,
+    lockstep: bool,
     convert: Callable[[Path, Path], dict[str, Any]] | None = None,
 ) -> Path:
     """Package an upstream checkpoint, unchanged or with converted weights.
@@ -145,7 +145,7 @@ def write_checkpoint_package(
         decode: Token selection settings.
         context_tokens: Longest attention history an episode may build up.
         environment: Provenance of the environment that runs the package.
-        lockstep: Play five rows per prediction, for simulation that waits for the model.
+        lockstep: Play five rows per prediction, for a robot or simulation that waits for the model.
         convert: Called with the checkpoint and the package's model folder. It writes models that
             replace the checkpoint's weights, and returns a record of the conversion.
 

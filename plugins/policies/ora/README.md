@@ -9,9 +9,28 @@ Runs [Ora](https://github.com/amazon-far/Ora), a 9B vision-language-action model
 | `openvino`  | Intel GPU, or CPU (very slow)    | Default. Works, with INT8 weights.                       |
 | `reference` | CPU or NVIDIA GPU, plain PyTorch | Works, but slow. Use it on NVIDIA GPUs or to check runs. |
 
+## Install
+
+From `library/`, install the plugin with the PyTorch build for your machine (`cpu`, `cu132` or `xpu`):
+
+```bash
+uv sync --extra cpu --extra ora
+```
+
+This can export and run packages. To only run them, install `plugins/policies/ora` without its `export` extra, which leaves out `physicalai-train`. Training is not supported.
+
+The first export or load installs a second environment, pinned to one Ora commit, for the worker:
+
+| Environment | Contents                                                                      | Size               |
+| ----------- | ----------------------------------------------------------------------------- | ------------------ |
+| `openvino`  | Our own locked OpenVINO project, added to the checkout. Linux on x86-64 only. | 1.5 GB             |
+| `reference` | Ora's own project and lock file, unchanged                                    | several times more |
+
+`pai engine prepare ora` installs `reference` ahead of time, and `pai engine prepare ora --enablement openvino` the other.
+
 ## Export
 
-Exporting needs the `export` extra, which installs `physicalai-train`; running a package does not. Download a checkpoint, then package it:
+Download a checkpoint, then package it:
 
 ```bash
 hf download Amazon-FAR/Ora-BF16 --revision 88b958391af7f29bcbbd166727d104d45391b713 --local-dir Ora-BF16
@@ -26,12 +45,12 @@ OraEngine.export(
     backend="openvino",
     cameras={"base_0_rgb": "overview", "left_wrist_0_rgb": "left", "right_wrist_0_rgb": "right"},
     camera_shapes={"base_0_rgb": (480, 640), "left_wrist_0_rgb": (480, 640), "right_wrist_0_rgb": (480, 640)},
-    lockstep=True,
 )
 ```
 
 - `camera_shapes` defaults to upstream's simulation, 450x600 for every camera.
-- Set `lockstep=True` when the robot or simulator waits for the model. Otherwise use the settings in [configs/runtime_async.yaml](configs/runtime_async.yaml).
+- The package plays five actions per prediction, for a robot or simulator that waits for the model. For one that does not wait, export with `lockstep=False` and use the settings in [configs/runtime_async.yaml](configs/runtime_async.yaml); other settings repeat some actions and skip others.
+- `decode` changes how Ora picks tokens, for example `decode={"action_temperature": 0.0}`.
 - `backend="openvino"` (the default) also converts the model. This takes about two minutes and needs up to 24 GB of memory and 30 GB of free disk space; the package takes 11 GB. `reference` only copies the checkpoint.
 - The exporter copies only known file names. It checks Ora's configuration, normalization statistics and action codec against the digests in the checkpoint. The checkpoint has no digest for the weights or tokenizer, so the package only records theirs.
 
@@ -40,11 +59,10 @@ OraEngine.export(
 ```python
 from physicalai.inference import InferenceModel
 
-model = InferenceModel("ora-package")
-model.reset()  # at the start of every episode
+with InferenceModel("ora-package") as model:  # stops the worker at the end
+    model.reset()  # at the start of every episode
+    actions = model.predict_action_chunk(observation)
 ```
-
-The first export or load installs the pinned environment: 1.5 GB for `openvino`, several times more for the others.
 
 For `openvino`, `device="auto"` picks a discrete Intel GPU, then an integrated one, then the CPU. Name a device with `device="gpu.1"` or `device="cpu"`. The opening plan of an episode takes about 25 s on the laptop, because Ora writes over 200 tokens before its first action.
 

@@ -10,7 +10,7 @@ Gap upstream leaves -> patch (upstream symbol replaced or relied on):
 
 - Model loading enables remote code -> `guard_remote_code`
   (``transformers.dynamic_module_utils.get_class_from_dynamic_module``)
-- Only the installed wheel is importable, and the TensorRT-LLM environment has none -> `add_checkout`
+- Only the installed wheel is importable, and the OpenVINO environment has none -> `add_checkout`
   (``ora`` package at the checkout root)
 - Checkpoints choose which Python modules are imported -> `load_policy` (``ora.utils.class_path``)
 - Reading a checkpoint's config needs the TensorRT-LLM server script -> `load_policy`

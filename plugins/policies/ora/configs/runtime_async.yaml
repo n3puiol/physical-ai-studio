@@ -1,4 +1,4 @@
-# Run an Ora package in real time. Edit every CHANGE_ME, then start it with Physical AI Runtime.
+# Run an Ora package in real time. Export it with `lockstep=False`. Edit every CHANGE_ME, then start it with Physical AI Runtime.
 #
 # Do not change `fps`, `request_threshold`, or the execution class: Ora's actions start five steps
 # after the observation, and the plugin lines them up only for one prediction every five steps.

@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from physicalai.inference.model import InferenceModel
 from physicalai.isolate import Environment
+from physicalai.runtime import ChunkedActionQueue, SyncExecution
 
 from physicalai_ora_policy_plugin import envs
 from physicalai_ora_policy_plugin.engine import OraEngine
@@ -62,7 +63,7 @@ def _observation(task: str = "stack", size: tuple[int, int] = (450, 600)) -> dic
 
 @pytest.fixture
 def package(make_checkpoint: Callable[..., Path], tmp_path: Path) -> Path:
-    return OraEngine.export(make_checkpoint(), tmp_path / "package", "reference", lockstep=True)
+    return OraEngine.export(make_checkpoint(), tmp_path / "package", "reference")
 
 
 @pytest.fixture
@@ -125,14 +126,24 @@ def test_episode_through_the_adapter(
         adapter.predict(_observation())
 
 
-def test_lockstep_package_through_inference_model(package: Path, options: dict[str, Any]) -> None:
-    """Needs the installed entry point, so it also checks registration."""
-    model = InferenceModel(package, **options)
-    try:
-        outputs = model(_observation())
-        assert outputs["action"].shape == (1, 5, 20)
-    finally:
-        model.adapter.close()
+def test_default_package_with_default_execution(package: Path, options: dict[str, Any]) -> None:
+    """Every prediction's rows play exactly once, in every episode."""
+    with InferenceModel(package, **options) as model:
+        assert model.chunk_size == 5
+        for _ in range(2):
+            model.reset()
+            execution, queue = SyncExecution(), ChunkedActionQueue()
+            execution.start(model, queue)
+            execution.warmup(_observation())
+            played = []
+            for _ in range(15):
+                execution.maybe_request(_observation())
+                action = queue.pop()
+                assert action is not None
+                played.append(action[0])
+            np.testing.assert_allclose(played, [0.5] * 5 + [0.51] * 5 + [0.52] * 5, atol=1e-6)
+        worker = model.adapter._worker
+    assert worker.closed
 
 
 def test_wrong_image_size_is_rejected(package: Path, options: dict[str, Any]) -> None:
