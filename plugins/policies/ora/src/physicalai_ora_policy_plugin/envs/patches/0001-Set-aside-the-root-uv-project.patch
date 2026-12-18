@@ -1,0 +1,22 @@
+From bd44c1a71d9b6c57ce73ea68b7b217fb01a84870 Mon Sep 17 00:00:00 2001
+From: Physical AI Studio <noreply@example.invalid>
+Date: Fri, 18 Dec 2026 11:15:17 +0100
+Subject: [PATCH 1/2] Set aside the root uv project
+
+---
+ pyproject.toml => pyproject.ora.toml | 0
+ uv.lock => uv.ora.lock               | 0
+ 2 files changed, 0 insertions(+), 0 deletions(-)
+ rename pyproject.toml => pyproject.ora.toml (100%)
+ rename uv.lock => uv.ora.lock (100%)
+
+diff --git a/pyproject.toml b/pyproject.ora.toml
+similarity index 100%
+rename from pyproject.toml
+rename to pyproject.ora.toml
+diff --git a/uv.lock b/uv.ora.lock
+similarity index 100%
+rename from uv.lock
+rename to uv.ora.lock
+--
+2.56.1

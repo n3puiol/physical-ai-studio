@@ -3632,6 +3632,32 @@ requires-dist = [
 provides-extras = ["native", "train", "vla", "tests"]
 
 [[package]]
+name = "physicalai-ora-policy-plugin"
+version = "0.1.0"
+source = { editable = "../plugins/policies/ora" }
+dependencies = [
+    { name = "numpy" },
+    { name = "physicalai" },
+    { name = "uv" },
+]
+
+[package.optional-dependencies]
+export = [
+    { name = "physicalai-train" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "numpy", specifier = ">=1.26" },
+    { name = "physicalai", git = "https://github.com/openvinotoolkit/physicalai.git?rev=462d24ef84a82279faa13c8994646d8cb37609a9" },
+    { name = "physicalai-train", marker = "extra == 'export'", editable = "." },
+    { name = "pytest", marker = "extra == 'tests'", specifier = ">=9.0.3" },
+    { name = "pyyaml", marker = "extra == 'tests'", specifier = ">=6" },
+    { name = "uv", specifier = ">=0.13.4,<0.14" },
+]
+provides-extras = ["export", "tests"]
+
+[[package]]
 name = "physicalai-train"
 version = "0.3.0"
 source = { editable = "." }
@@ -3738,6 +3764,9 @@ molmoact2 = [
 nncf = [
     { name = "nncf" },
 ]
+ora = [
+    { name = "physicalai-ora-policy-plugin", extra = ["export"] },
+]
 pi05 = [
     { name = "pillow" },
     { name = "safetensors" },
@@ -3827,6 +3856,7 @@ requires-dist = [
     { name = "physicalai", git = "https://github.com/openvinotoolkit/physicalai.git?rev=462d24ef84a82279faa13c8994646d8cb37609a9" },
     { name = "physicalai-gr00t-policy-plugin", extras = ["train"], marker = "extra == 'gr00t'", editable = "../plugins/policies/gr00t" },
     { name = "physicalai-lerobot-policy-plugin", extras = ["train"], marker = "extra == 'lerobot'", editable = "../plugins/policies/lerobot" },
+    { name = "physicalai-ora-policy-plugin", extras = ["export"], marker = "extra == 'ora'", editable = "../plugins/policies/ora" },
     { name = "physicalai-train", extras = ["cosmos3"], marker = "extra == 'policies'" },
     { name = "physicalai-train", extras = ["diffusion"], marker = "extra == 'policies'" },
     { name = "physicalai-train", extras = ["executorch"], marker = "extra == 'executorch-openvino'" },
@@ -3882,7 +3912,7 @@ requires-dist = [
     { name = "uv", specifier = ">=0.13.4,<0.14" },
     { name = "wandb", marker = "extra == 'loggers'", specifier = ">=0.22" },
 ]
-provides-extras = ["cpu", "cu132", "xpu", "tests", "loggers", "libero", "lerobot", "gr00t", "diffusion", "pi05", "smolvla", "molmoact2", "rldx1", "cosmos3", "nncf", "xr0", "executorch", "executorch-openvino", "policies", "all"]
+provides-extras = ["cpu", "cu132", "xpu", "tests", "loggers", "libero", "lerobot", "gr00t", "ora", "diffusion", "pi05", "smolvla", "molmoact2", "rldx1", "cosmos3", "nncf", "xr0", "executorch", "executorch-openvino", "policies", "all"]
 
 [package.metadata.requires-dev]
 dev = [
