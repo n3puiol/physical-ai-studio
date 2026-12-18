@@ -9,6 +9,7 @@ import ast
 import subprocess  # ruff: ignore[suspicious-subprocess-import]  # Runs a fixed local import-isolation probe.
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -16,7 +17,20 @@ from physicalai_ora_policy_plugin import envs
 from physicalai_ora_policy_plugin.engine import OPENVINO_ENABLEMENT, OraEngine
 from physicalai_ora_policy_plugin.runtime.descriptor import FORMATS
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 _PKG_ROOT = Path(__file__).parents[1] / "src" / "physicalai_ora_policy_plugin"
+
+
+def _run_python(code: str) -> None:
+    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  # Runs a fixed local import probe.
+        [sys.executable, "-P", "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_each_format_has_its_own_environment() -> None:
@@ -72,6 +86,24 @@ def test_host_and_worker_never_import_each_other() -> None:
     assert not offenders
 
 
+def test_installed_plugin_is_found_and_exports_without_heavy_imports(
+    make_checkpoint: Callable[..., Path],
+    tmp_path: Path,
+) -> None:
+    code = f"""
+import sys
+import physicalai_ora_policy_plugin.runtime.descriptor
+from physicalai.engine import Engine
+from physicalai.inference.adapters import adapter_registry
+
+assert "ora" in adapter_registry.names()
+Engine.get("ora").export({str(make_checkpoint())!r}, {str(tmp_path / "package")!r}, "reference")
+heavy = ("torch", "transformers", "openvino", "lightning", "physicalai_ora_policy_plugin.worker")
+assert not [m for m in sys.modules for name in heavy if m == name or m.startswith(name + ".")]
+"""
+    _run_python(code)
+
+
 def test_registration_is_lazy_and_runtime_stays_light() -> None:
     code = f"""
 import sys
@@ -92,10 +124,4 @@ assert not loaded("physicalai.isolate")
 import physicalai_ora_policy_plugin.runtime.adapter
 assert not loaded("physicalai.engine", "torch", plugin + ".worker")
 """
-    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]  # Runs a fixed local import probe.
-        [sys.executable, "-c", code],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    _run_python(code)

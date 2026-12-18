@@ -19,6 +19,7 @@ Engine registry (`physicalai.engines`)
   ├── Trainer: first-party Lightning training, in-process
   ├── LeRobotEngine: LeRobot's own config, CLI and trainer, in a locked worker environment
   ├── Gr00tEngine: Isaac-GR00T at a pinned commit, plus an OpenVINO enablement
+  ├── OraEngine: Ora at a pinned commit, plus an OpenVINO enablement; export and inference only
   └── other framework or repository engines, added as plugins
             │
 locked worker environments (`physicalai.isolate`)
@@ -160,6 +161,10 @@ with Engine.load(openvino) as model:
 - **Inference:** GR00T's pins conflict with Runtime's, so the Runtime adapter runs GR00T in a worker of the package's environment and exchanges pickle-free frames over pipes.
 
 The [plugin README](../../../../plugins/policies/gr00t/README.md) covers packages, model access, security and validation.
+
+## Repository plugin: Ora
+
+`plugins/policies/ora/` packages and runs [Ora](https://github.com/amazon-far/Ora), a 9B model for two-arm robots, in the same way. Its engine only exports, so `pai train` rejects it. The `openvino` enablement converts a checkpoint to INT8 for Intel GPUs and CPU with a `BundledPatches` project; the engine's own environment runs the checkpoint in plain PyTorch. The [plugin README](../../../../plugins/policies/ora/README.md) covers setup, inputs and speed.
 
 ## Enablements
 

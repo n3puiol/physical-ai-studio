@@ -139,12 +139,55 @@ def test_jpeg_round_trip_keeps_shape_and_changes_little(workers: dict[str, Modul
     assert np.abs(result.astype(int) - frame).max() < 8
 
 
-def test_missing_backends_say_so(workers: dict[str, ModuleType]) -> None:
+def test_inference_server_loads_predicts_and_resets(
+    workers: dict[str, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaded: list[Any] = []
+
+    class _Backend(_ScriptedBackend):
+        device, action_steps, action_start_offset, action_dim = "GPU", 5, 5, 20
+
+        def __init__(self, path: Path, **options: Any) -> None:  # ruff: ignore[any-type]
+            super().__init__(workers["ora_turns"], ["plan", "act"])
+            loaded.extend([self, path, options])
+
+    module = ModuleType("backend_openvino")
+    module.OpenVinoBackend = _Backend  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "backend_openvino", module)
+    monkeypatch.setattr(workers["ora_patches"], "add_checkout", loaded.append)
+    monkeypatch.setattr(workers["ora_patches"], "guard_remote_code", lambda: loaded.append("guarded"))
+
     server = workers["ora_infer_worker"].InferenceServer()
-    with pytest.raises(NotImplementedError, match="not implemented yet"):
-        server.load(None, "onnx", "model", "embodiment", [], {}, 1)
+    with pytest.raises(ValueError, match="Unknown Ora package format 'onnx'"):
+        server.load("ctx", "onnx", "model", "embodiment", [], {}, 1)
     with pytest.raises(RuntimeError, match="Load an Ora package"):
         server.predict({}, np.zeros(20), "stack")
+    assert not loaded
+
+    decode = DecodeSettings(jpeg_quality=None).to_dict()
+    info = server.load("ctx", "openvino", "model", "two arms", ["base"], decode, 9, device="gpu", seed=3)
+    assert {**info, "load_seconds": 0} == {
+        "device": "GPU",
+        "load_seconds": 0,
+        "action_steps": 5,
+        "action_start_offset": 5,
+        "action_dim": 20,
+    }
+    ctx, guarded, backend, path, options = loaded
+    assert (ctx, guarded, path) == ("ctx", "guarded", Path("model"))
+    assert options == {
+        "embodiment": "two arms",
+        "cameras": ["base"],
+        "decode": decode,
+        "context_tokens": 9,
+        "device": "gpu",
+        "seed": 3,
+    }
+    result = server.predict({}, np.zeros(20), "stack")
+    assert (result["actions"].shape, result["text"], result["task_done"]) == ((5, 20), ["plan"], False)
+    server.reset()
+    assert backend.resets == 1
 
 
 def test_worker_needs_the_ora_checkout(
@@ -192,3 +235,10 @@ def test_remote_code_is_refused(workers: dict[str, ModuleType], monkeypatch: pyt
     for module in (dynamic, auto):
         with pytest.raises(RuntimeError, match="disabled by Physical AI"):
             module.get_class_from_dynamic_module("x.Y", "repo")
+
+
+def test_remote_code_guard_fails_closed(workers: dict[str, ModuleType], monkeypatch: pytest.MonkeyPatch) -> None:
+    name = "transformers.dynamic_module_utils"
+    monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    with pytest.raises(AttributeError, match="get_class_from_dynamic_module"):
+        workers["ora_patches"].guard_remote_code()

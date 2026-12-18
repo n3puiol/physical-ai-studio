@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from physicalai.engine import Enablement, Engine, run_job
 
 from physicalai_ora_policy_plugin import envs
-from physicalai_ora_policy_plugin.envs import FRAMEWORK, OPENVINO, REFERENCE, WORKER_DIR
+from physicalai_ora_policy_plugin.envs import FRAMEWORK, OPENVINO, OPENVINO_PROJECT, REFERENCE, WORKER_DIR
 from physicalai_ora_policy_plugin.runtime.descriptor import (
     CAMERA_SHAPES,
     CAMERAS,
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 OPENVINO_ENABLEMENT = Enablement(
     name="openvino",
     provides={POLICY: {"export": (FORMAT_OPENVINO,)}},
-    upstream=f"{envs.UPSTREAM.repository}@{envs.UPSTREAM.revision}",
+    upstream=f"{envs.UPSTREAM.repository}@{envs.UPSTREAM.revision} + bundled patches, tree {OPENVINO_PROJECT.tree}",
     env=OPENVINO,
 )
 
@@ -59,9 +59,9 @@ class OraEngine(Engine):
         *,
         cameras: Mapping[str, str] | None = None,
         camera_shapes: Mapping[str, tuple[int, int]] | None = None,
-        decode: DecodeSettings | None = None,
+        decode: DecodeSettings | Mapping[str, Any] | None = None,
         context_tokens: int = CONTEXT_TOKENS,
-        lockstep: bool = False,
+        lockstep: bool = True,
         interpreter: str | Path | None = None,
         project: str | Path | None = None,
         **options: Any,  # ruff: ignore[any-type]  # Rejected below; part of the Engine signature.
@@ -75,10 +75,11 @@ class OraEngine(Engine):
                 NVIDIA GPUs or CPU: correct but slow).
             cameras: Ora camera name to Runtime camera name; defaults to Ora's own names.
             camera_shapes: Ora camera name to ``(height, width)``; defaults to upstream's simulation.
-            decode: Token selection settings.
+            decode: Token selection settings, or a mapping of those that differ from the defaults.
             context_tokens: Longest attention history an episode may build up.
-            lockstep: Play five rows per prediction, for simulation that waits for the model.
-                Otherwise run the package with ``AsyncExecution(request_threshold=0.6)``.
+            lockstep: Play five rows per prediction, for a robot or simulation that waits for the
+                model. If false, run the package with ``AsyncExecution(request_threshold=0.6)``:
+                any other schedule repeats some actions and skips others.
             interpreter: User-managed interpreter for the ``openvino`` conversion, instead of the
                 managed environment.
             project: Patched Ora checkout used by *interpreter*.
@@ -89,12 +90,12 @@ class OraEngine(Engine):
 
         Raises:
             TypeError: If an unknown option is passed.
-            ValueError: If *backend* is unknown.
+            ValueError: If *backend* is unknown or a setting is invalid.
         """
         if options:
             msg = f"Unknown Ora export options: {sorted(options)}."
             raise TypeError(msg)
-        package_format = backend or FORMAT_OPENVINO
+        package_format = FORMAT_OPENVINO if backend is None else backend
         if package_format not in envs.FORMAT_ENVIRONMENTS:
             msg = f"Ora exports {sorted(envs.FORMAT_ENVIRONMENTS)}, got {backend!r}."
             raise ValueError(msg)
@@ -122,7 +123,7 @@ class OraEngine(Engine):
                 action=MODALITIES,
             ),
             camera_shapes=camera_shapes if camera_shapes is not None else CAMERA_SHAPES,
-            decode=decode if decode is not None else DecodeSettings(),
+            decode=DecodeSettings.model_validate({} if decode is None else decode),
             context_tokens=context_tokens,
             environment=envs.provenance(envs.FORMAT_ENVIRONMENTS[package_format]),
             lockstep=lockstep,

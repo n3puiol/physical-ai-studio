@@ -4,8 +4,7 @@
 """Ora's turn rules, shared by every backend.
 
 Ora answers each observation with either text or an action chunk. `TurnLoop` decides what to
-send next; a backend runs one turn at a time. `TokenPicker` holds the token selection rules for
-backends that do not bring their own (upstream's TensorRT-LLM backend does).
+send next; a backend runs one turn at a time. `TokenPicker` holds the token selection rules.
 
 Needs only NumPy, plus Pillow for the JPEG round trip.
 """

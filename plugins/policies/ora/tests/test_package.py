@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from physicalai.engine import Engine, TrainingEngine
 from physicalai.inference.manifest import Manifest
 
 from physicalai_ora_policy_plugin import envs
@@ -25,6 +26,8 @@ _EMPTY_CONFIG = {"path": "ora_config.json", "sha256": hashlib.sha256(b"{}").hexd
 
 
 def test_engine_reports_what_it_provides() -> None:
+    assert Engine.get("ora") is OraEngine
+    assert not issubclass(OraEngine, TrainingEngine)
     assert OraEngine.policies() == ["ora"]
     capabilities = OraEngine.capabilities("ora")
     assert capabilities.export_formats == ("openvino", "reference")
@@ -38,7 +41,7 @@ def test_package_contents(make_checkpoint: Callable[..., Path], tmp_path: Path) 
     (checkpoint / "modeling_evil.py").write_text("raise SystemExit", encoding="utf-8")
     (checkpoint / "training_args.bin").write_bytes(b"pickle")
     cameras = dict(zip(CAMERAS, ("overview", "left", "right"), strict=True))
-    package = OraEngine.export(checkpoint, tmp_path / "package", "reference", cameras=cameras)
+    package = OraEngine.export(checkpoint, tmp_path / "package", "reference", cameras=cameras, lockstep=False)
 
     artifact = package / descriptor_mod.ARTIFACT_NAME
     copied = {path.name for path in (artifact / "model").iterdir()}
@@ -105,12 +108,12 @@ def test_failed_conversion_leaves_no_package(
     assert not (tmp_path / "package").exists()
 
 
-def test_lockstep_package_plays_five_rows(make_checkpoint: Callable[..., Path], tmp_path: Path) -> None:
-    package = OraEngine.export(make_checkpoint(), tmp_path / "package", "reference", lockstep=True)
+def test_packages_play_five_rows_by_default(make_checkpoint: Callable[..., Path], tmp_path: Path) -> None:
+    package = OraEngine.export(make_checkpoint(), tmp_path / "package", "reference", decode={"action_top_k": 5})
     manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))["model"]
     assert manifest["postprocessors"] == [{"type": "action_chunk_trimmer", "n_action_steps": 5}]
     descriptor = descriptor_mod.load_descriptor(package / descriptor_mod.ARTIFACT_NAME)
-    assert descriptor["format"] == "reference"
+    assert descriptor["decode"] == DecodeSettings(action_top_k=5).to_dict()
 
 
 @pytest.mark.parametrize(
@@ -156,10 +159,22 @@ def test_altered_missing_and_linked_files_are_rejected(make_checkpoint: Callable
         OraEngine.export(linked, tmp_path / "package")
 
 
+def test_existing_outputs_are_not_overwritten(make_checkpoint: Callable[..., Path], tmp_path: Path) -> None:
+    kept = tmp_path / "package" / "kept"
+    kept.parent.mkdir()
+    kept.touch()
+    with pytest.raises(FileExistsError):
+        OraEngine.export(make_checkpoint(), tmp_path / "package", "reference")
+    assert kept.exists()
+
+
 @pytest.mark.parametrize(
     ("options", "error", "match"),
     [
         ({"backend": "onnx"}, ValueError, "Ora exports"),
+        ({"backend": ""}, ValueError, "Ora exports"),
+        ({"decode": {"action_top_k": 0}}, ValueError, "action_top_k"),
+        ({"decode": {"top_k": 5}}, ValueError, "top_k"),
         ({"precision": "int4"}, TypeError, "precision"),
         ({"cameras": {"base_0_rgb": "overview"}}, ValueError, "one Runtime camera"),
         ({"cameras": dict.fromkeys(CAMERAS, "overview")}, ValueError, "one Runtime camera"),

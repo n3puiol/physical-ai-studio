@@ -56,11 +56,11 @@ class InferenceServer:
             The action timing and layout, which the host checks.
 
         Raises:
-            NotImplementedError: If *format* has no backend yet.
+            ValueError: If *format* is unknown.
         """
         if format not in _BACKENDS:
-            msg = f"The {format!r} backend for Ora is not implemented yet. Export with one of {sorted(_BACKENDS)}."
-            raise NotImplementedError(msg)
+            msg = f"Unknown Ora package format {format!r}; choose from {sorted(_BACKENDS)}."
+            raise ValueError(msg)
         started = time.monotonic()
         patches.add_checkout(ctx)
         patches.guard_remote_code()
