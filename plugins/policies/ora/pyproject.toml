@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "physicalai-ora-policy-plugin"
+version = "0.1.0"
+description = "Ora vision-language-action model inference for Physical AI"
+readme = "README.md"
+requires-python = ">=3.12, <3.15"
+license = "Apache-2.0"
+dependencies = [
+    "physicalai>=0.4.1.dev57,<0.5",
+    "numpy>=1.26",
+    "uv>=0.13.4,<0.14",
+]
+
+[project.optional-dependencies]
+# OraEngine builds on physicalai.engine, which physicalai-train provides. Running packages does not need it.
+export = ["physicalai-train>=0.3.0"]
+tests = ["pytest>=9.0.3", "pyyaml>=6"]
+
+[project.entry-points."physicalai.engines"]
+ora = "physicalai_ora_policy_plugin.engine:OraEngine"
+
+[project.entry-points."physicalai.inference.adapters"]
+ora = "physicalai_ora_policy_plugin.runtime:register"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/physicalai_ora_policy_plugin"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/README.md",
+    "/pyproject.toml",
+    "/configs/**",
+    "/src/physicalai_ora_policy_plugin/**",
+]
+
+[tool.uv.sources]
+physicalai = { git = "https://github.com/openvinotoolkit/physicalai.git", rev = "462d24ef84a82279faa13c8994646d8cb37609a9" }
+# Keep the optional export extra on this checkout's Runtime source.
+physicalai-train = { path = "../../../library", editable = true }
+
+[tool.ruff]
+extend = "../../../pyproject.toml"
+src = ["src", "tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["implicit-namespace-package", "undocumented-public-function", "assert", "magic-value-comparison", "import-private-name", "private-member-access"]
+"src/physicalai_ora_policy_plugin/*/__init__.py" = ["non-empty-init-module"]
+# Workers adapt untyped upstream code, including its private members.
+"src/physicalai_ora_policy_plugin/worker/*.py" = ["implicit-namespace-package", "import-outside-top-level", "any-type", "private-member-access"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+show_error_codes = true
+explicit_package_bases = true

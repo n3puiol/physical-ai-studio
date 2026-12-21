@@ -1,0 +1,27 @@
+# Run an Ora package in real time. Export it with `lockstep=False`. Edit every CHANGE_ME, then start it with Physical AI Runtime.
+#
+# Do not change `fps`, `request_threshold`, or the execution class: Ora's actions start five steps
+# after the observation, and the plugin lines them up only for one prediction every five steps.
+#
+# The robot must accept Ora's 20 absolute end-effector values. No Runtime robot does today.
+
+runtime:
+  robot:
+    class_path: CHANGE_ME
+
+  action_source:
+    class_path: physicalai.runtime.PolicySource
+    init_args:
+      model:
+        class_path: physicalai.inference.InferenceModel
+        init_args:
+          export_dir: CHANGE_ME
+      execution:
+        class_path: physicalai.runtime.AsyncExecution
+        init_args:
+          request_threshold: 0.6
+      task: CHANGE_ME
+
+  cameras: {} # CHANGE_ME: base_0_rgb, left_wrist_0_rgb and right_wrist_0_rgb, at the package's sizes
+
+  fps: 30.0
